@@ -1,0 +1,385 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Leeds 3D · 利兹城市地图</title>
+<style>
+*{box-sizing:border-box}body{margin:0;overflow:hidden;background:#c5d6dc;color:#172b34;font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;--glass:rgba(250,252,251,.96);--dark:#162c33;--teal:#14665a}canvas{display:block}button,input{font:inherit;color:inherit;border:0;background:none}button{cursor:pointer;font-weight:550}button:hover{background:#dce7e4}a{color:inherit}#hud{position:absolute;inset:0;pointer-events:none;z-index:2}#hud>*{position:absolute;pointer-events:auto}header,aside,nav,article,details,#turn{box-shadow:0 2px 16px #0c222e30;border-radius:16px;background:var(--glass)}header{left:22px;top:22px;width:278px;padding:17px 18px 13px}.row{display:flex;align-items:center;gap:12px}.emblem{background:#176553;color:white;padding:8px;border-radius:13px}svg{display:block;width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}h1{font-size:21px;letter-spacing:-.6px;margin:0}small{font-size:11px;color:#51666b}#search{margin-top:13px;display:flex;background:#e8eeed;border-radius:10px;padding:10px;gap:8px;align-items:center}#search svg{width:17px;height:17px;color:#557276}input{outline:0;width:92%;font-size:13px}#found button{display:block;width:100%;text-align:left;padding:10px;font-size:13px;border-bottom:1px solid #ddd}#found{max-height:38vh;overflow:auto}aside{right:22px;top:98px;display:grid;padding:4px}aside button,#turn{display:grid;place-items:center;height:43px;width:43px;border-radius:12px}aside button+button{border-top:1px solid #d9e0e0}#turn{right:20px;top:21px;width:55px;height:55px;border-radius:50%;font:bold 10px Arial;display:flex;flex-direction:column;justify-content:center;gap:2px}#turn svg{width:24px;height:26px}nav{display:flex;align-items:center;bottom:43px;left:50%;transform:translateX(-50%);padding:6px;gap:3px;white-space:nowrap}nav button{display:flex;align-items:center;border-radius:11px;gap:7px;padding:12px 17px;font-size:14px}nav .on,aside .on{background:#14665a;color:white}article{top:167px;left:22px;width:278px;padding:18px}article h2{font-size:18px;margin:0 20px 14px 0;line-height:1.27}article p{margin:8px 0;display:flex;justify-content:space-between;font-size:13px}article a{font-size:12px;color:var(--teal)}#focus{margin-top:13px;padding:9px;border-radius:9px;background:var(--dark);color:white;width:100%}#close{position:absolute;right:8px;top:8px;border-radius:50%;font-size:20px}details{left:22px;bottom:47px;font-size:12px;padding:12px 15px}summary{cursor:pointer;font-weight:bold}details p{margin:11px 0 0}i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:7px}footer{bottom:0;left:0;right:0;display:flex;flex-wrap:wrap;justify-content:space-between;gap:3px;background:#f5faf4d9;padding:5px 13px;font-size:10px}#pins{inset:0;pointer-events:none}.pin{position:absolute;white-space:nowrap;font:600 12px -apple-system,sans-serif;padding:5px 9px;border-radius:6px;background:#10242ad9;color:white;transform:translate(-50%,-100%);box-shadow:0 2px 7px #0003;pointer-events:auto}.pin:hover{background:#12584d}.pin:after{content:"";position:absolute;left:50%;top:100%;height:16px;border-left:1px solid white}.pin:before{content:"";position:absolute;left:calc(50% - 3px);top:calc(100% + 13px);width:5px;height:5px;border-radius:50%;background:#fff;border:1px solid #174336}#status{top:50%;left:50%;transform:translate(-50%,-50%);background:var(--dark);color:white;padding:17px 26px;border-radius:15px}#scale{bottom:48px;right:22px;border:2px solid #fff;border-top:0;color:white;font-size:12px;text-shadow:0 0 4px #000,1px 1px 2px #000;text-align:center;box-shadow:0 2px 2px #0005}
+@media(max-width:900px){nav button{padding:10px}nav button svg{display:none}#guide{display:none}details{bottom:115px}header{left:10px;top:10px;width:236px;padding:12px}article{top:135px;left:10px;width:236px}aside{right:10px;top:84px}#turn{right:8px;top:10px}#scale{bottom:115px}footer{font-size:9px}nav{max-width:98%;overflow:auto;bottom:49px}nav button{font-size:12px;padding:10px 8px}}
+
+:root{--T:env(safe-area-inset-top,0px);--L:env(safe-area-inset-left,0px);--R:env(safe-area-inset-right,0px);--B:env(safe-area-inset-bottom,0px)}
+body,html{width:100%;height:100%;overscroll-behavior:none;-webkit-text-size-adjust:100%}canvas{position:fixed;inset:0;touch-action:none}
+button,summary{touch-action:manipulation;-webkit-tap-highlight-color:transparent}#hud{user-select:none;-webkit-user-select:none}#query{user-select:text;-webkit-user-select:text}
+#meta{display:none}#status{max-width:90vw;white-space:nowrap}#gesture{display:none}#card{max-height:65vh;overflow:auto}
+nav{max-width:96vw;overflow-x:auto}nav button{padding:12px}
+@media(max-width:1150px){nav button svg{display:none}nav button{padding:12px 10px}details,#scale{bottom:116px}#guide{display:none}}
+@media(max-width:920px),(pointer:coarse){
+header{top:calc(10px + var(--T));left:calc(12px + var(--L));width:min(273px,100vw - 94px - var(--L) - var(--R));padding:12px 14px;border-radius:17px}
+h1{font-size:18px}.emblem{padding:6px;border-radius:10px}.row{gap:9px}#summary{font-size:11px}
+#query{font-size:16px;height:22px;padding:0;min-width:0}#query::placeholder{font-size:13px}
+#search{padding:7px 9px;margin-top:9px}#found{max-height:30dvh}#found button{min-height:44px}
+#turn{top:calc(10px + var(--T));right:calc(12px + var(--R));width:48px;height:48px}
+aside{top:calc(69px + var(--T));right:calc(12px + var(--R));padding:2px}aside button{width:44px;height:44px}
+#scale{bottom:calc(148px + var(--B));right:calc(14px + var(--R))}
+nav{width:min(540px,100vw - 20px - var(--L) - var(--R));padding:5px;bottom:calc(43px + var(--B));display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2px}
+nav button{justify-content:center;padding:0;height:41px;font-size:13px;letter-spacing:-.2px}nav button:nth-child(4){font-size:12px}
+details{bottom:calc(148px + var(--B));left:calc(12px + var(--L));padding:11px 14px;border-radius:12px}
+#gesture{display:block;bottom:calc(200px + var(--B));left:50%;white-space:nowrap;transform:translateX(-50%);padding:9px 15px;border-radius:18px;font-size:12px;color:white;background:#162c33dd;pointer-events:none;transition:opacity .35s}
+footer{display:block;text-align:center;line-height:11px;padding:3px calc(6px + var(--R)) calc(4px + var(--B)) calc(6px + var(--L));font-size:9px}
+article{left:calc(12px + var(--L));top:calc(122px + var(--T));max-height:calc(100dvh - 281px - var(--T) - var(--B));width:min(270px,100vw - 88px);padding:15px}
+article h2{margin-bottom:9px;font-size:16px}article p{margin:6px 0}#close{width:36px;height:36px;top:3px;right:3px}
+#hud:has(article:not([hidden])) details{display:none}#hud:has(#query:focus) nav,#hud:has(#query:focus) details,#hud:has(#query:focus) #scale{display:none}
+.pin{font-size:11px;padding:6px 8px}
+}
+@media(max-width:365px){nav button,nav button:nth-child(4){font-size:11px}nav{bottom:calc(52px + var(--B))}}
+@media(max-height:530px) and (orientation:landscape){
+header{padding:9px 12px;width:223px}header .row{display:none}#search{margin:0}
+nav{display:flex;bottom:calc(25px + var(--B));width:max-content;max-width:calc(100vw - 140px - var(--L) - var(--R))}
+nav button{padding:0 10px;min-height:38px;font-size:12px}article{top:calc(73px + var(--T));max-height:calc(100dvh - 165px - var(--B) - var(--T))}
+#scale{display:none}aside button{height:37px}details{bottom:calc(89px + var(--B))}#gesture{bottom:calc(92px + var(--B))}
+}
+#stairs{display:flex;align-items:center;gap:8px;border-radius:22px;padding:0 17px;height:42px;left:50%;transform:translateX(-50%);bottom:116px;background:var(--dark);color:white;box-shadow:0 3px 14px #0003;white-space:nowrap}
+#stairs svg{color:#95e9ba}#stairs:hover,#walk:hover{background:#135a4c}
+#walkPanel{display:none}.walking #hud>*:not(#walkPanel,footer,#status){display:none!important}
+.walking #walkPanel{display:block;background:var(--glass);box-shadow:0 3px 30px #13242433;border-radius:18px;bottom:calc(44px + var(--B));left:50%;transform:translateX(-50%);width:min(475px,100vw - 24px - var(--L) - var(--R));padding:14px 17px 9px}
+#walkPanel .row{gap:9px}#walkPanel strong{font-size:16px}#walkPanel button{height:42px;padding:0 14px;border-radius:11px}#walkPanel small{display:block;margin-top:3px;font-size:11px}#walkBack{margin-left:auto;background:#e4ece9;color:var(--teal);white-space:nowrap}
+#progress{accent-color:var(--teal);padding:0;margin:0;flex:1;min-width:40px;touch-action:none;height:44px}
+#walkPanel .move{margin-top:8px}#walk{background:var(--teal);color:#fff;min-width:64px}
+#stepNumber{font-size:13px;min-width:78px;text-align:right;font-variant-numeric:tabular-nums}
+.walking #guide{visibility:hidden}
+@media(max-width:920px),(pointer:coarse){
+#stairs{bottom:calc(146px + var(--B));font-size:12px;height:40px;padding:0 13px;gap:6px}#stairs svg{width:18px}
+#hud:has(#query:focus) #stairs,#hud:has(details[open]) #stairs{display:none}
+#walkPanel button{font-size:13px;padding:0 10px}#walkPanel strong{font-size:15px}
+}
+@media(max-width:390px){#scale{display:none}#stairs{left:55%}#walkPanel small{font-size:10px}}
+@media(max-height:530px) and (orientation:landscape){#stairs{top:calc(13px + var(--T));bottom:auto}#gesture{display:none}.walking #walkPanel{bottom:calc(28px + var(--B));padding:7px 12px}#walkPanel .move{margin-top:0}#walkPanel small{display:none}}
+</style>
+<div id="hud">
+<div id="pins"></div>
+<header><div class="row"><div class="emblem"><svg viewBox="0 0 24 24"><path d="M2 6l6-3 8 3 6-3v15l-6 3-8-3-6 3zM8 3v15m8-12v15"/></svg></div><div><h1>利兹 · Leeds</h1><small id="summary">英国 · 西约克郡</small></div></div>
+<div id="search"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="M16 16l5 5"/></svg><input type="search" placeholder="搜索地名，如 Triangle" id="query" autocomplete="off"></div><div id="found"></div></header>
+<article id="card" hidden><button id="close" aria-label="关闭">×</button><h2 id="title"></h2><p>建筑类型<b id="use"></b></p><p>主体高度<b id="height"></b></p><p>高度来源<b id="source"></b></p><p>立面示意<b id="style"></b></p><p id="extra"></p><a id="osm" target="_blank" rel="noopener">查看 OpenStreetMap ↗</a><button id="focus">聚焦建筑</button></article>
+<button id="turn" title="恢复正北">N<svg id="needle" viewBox="0 0 24 26" style="stroke:none"><path fill="#b64233" d="M12 0L5 13h14Z"/><path fill="#86999d" d="M12 26L5 13h14Z"/></svg></button>
+<aside id="tools"></aside>
+<details><summary>地图图例</summary><p><i style="background:#995341"></i>砖墙与联排住宅</p><p><i style="background:#caba97"></i>石材建筑</p><p><i style="background:#58798e"></i>玻璃与金属幕墙</p><p><i style="background:#65783d"></i>树冠与绿地</p><p><i style="background:#525455"></i>机动车道</p><p><i style="background:#ada28f"></i>人行铺装</p><p><small>立面与部分高度为估算</small></p></details>
+<button id="stairs" title="The Triangle 后方的 Ninety-Nine Steps"><svg viewBox="0 0 24 24"><path d="M2 20h5v-5h5v-5h5V5h5M3 10l6-6M4 4h5v5"/></svg>长阶漫游</button>
+<section id="walkPanel"><div class="row"><div><strong>Ninety-Nine Steps</strong><small>Westfield Road → Belle Vue Road</small></div><button id="walkBack">返回地图</button></div>
+<div class="row move"><button id="walk">上行</button><input id="progress" type="range" min="0" max="110" value="0" aria-label="所在台阶"><span id="stepNumber"></span></div></section>
+<nav></nav><div id="gesture">单指旋转　双指缩放或平移　轻点查建筑</div><div id="scale"></div><div id="status">正在载入三维地图…</div>
+<footer><span><a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a> · <a id="credit" href="https://cloudless.eox.at/"></a> · <a href="https://registry.opendata.aws/dataforgood-fb-forests/">Meta / WRI CHM</a> · Mapzen</span><span id="guide">左键旋转 · 右键平移 · 滚轮缩放 · 单击建筑 · 双击定位 · WASD 移动</span></footer>
+</div>
+__VENDOR__
+<script id="binary" type="application/octet-stream">__GLB__</script>
+<script>
+const $=id=>document.getElementById(id),data=__META__,T=THREE,V=T.Vector3,scene=new T.Scene();
+$('summary').textContent=data.catalog.length.toLocaleString()+' 栋建筑  ·  '+data.trees.toLocaleString()+' 棵树';
+$('credit').textContent=data.credit;
+const lite=data.mobile, touch=matchMedia('(pointer:coarse)').matches||navigator.maxTouchPoints>0;
+const cam=new T.PerspectiveCamera(48,1,.45,22000),r=new T.WebGLRenderer({antialias:!lite,powerPreference:lite?'default':'high-performance',alpha:false});
+let moving=false,settle=0,frame=0,drawn=0;
+function resolution(){const area=innerWidth*innerHeight;
+ return Math.min(devicePixelRatio,lite?(moving?1:1.55):1.65,Math.sqrt((lite?(moving?460000:1050000):2900000)/area))}
+function updateResolution(){let next=resolution();if(Math.abs(next-r.getPixelRatio())>.04)r.setPixelRatio(next)}
+function motion(){if(!lite)return;clearTimeout(settle);moving=true;settle=setTimeout(()=>{moving=false;draw()},180)}
+function hintOff(){$('gesture').style.opacity='0'}
+window.addEventListener('error',()=>{if(!$('status').hidden)$('status').textContent='载入异常，请在 Safari 重新打开'});
+r.domElement.addEventListener('webglcontextlost',e=>{e.preventDefault();$('status').hidden=false;$('status').textContent='正在恢复图形显示…'});
+r.domElement.addEventListener('webglcontextrestored',()=>{$('status').hidden=true;draw()});
+document.body.append(r.domElement);r.setPixelRatio(resolution());r.outputEncoding=T.sRGBEncoding;
+const sky=document.createElement('canvas');sky.height=512;sky.width=4;
+const ctx=sky.getContext('2d'),grad=ctx.createLinearGradient(0,0,0,512);
+grad.addColorStop(0,'#82b0d2');grad.addColorStop(.44,'#cfdee5');grad.addColorStop(1,'#dce3db');
+ctx.fillStyle=grad;ctx.fillRect(0,0,4,512);
+scene.background=new T.CanvasTexture(sky);scene.background.encoding=T.sRGBEncoding;scene.fog=new T.FogExp2(0xc5d7e1,.00055);
+const ctl=new T.OrbitControls(cam,r.domElement);ctl.maxPolarAngle=1.518;ctl.minDistance=8;ctl.maxDistance=8700;ctl.screenSpacePanning=false;ctl.zoomSpeed=1.15;ctl.rotateSpeed=touch?.56:.7;
+const sun=new T.DirectionalLight(0xfff2dc,1.32);
+// Leeds, 15:00 apparent solar time at summer solstice.
+const lat=53.801*Math.PI/180,dec=23.44*Math.PI/180,hour=Math.PI/4;
+sun.position.set(-Math.cos(dec)*Math.sin(hour),Math.sin(lat)*Math.sin(dec)+Math.cos(lat)*Math.cos(dec)*Math.cos(hour),Math.sin(lat)*Math.cos(dec)*Math.cos(hour)-Math.cos(lat)*Math.sin(dec)).multiplyScalar(2400);
+const skylight=new T.HemisphereLight(0xd5e8ff,0xc4a37a,.56);
+scene.add(sun,sun.target,skylight);
+sun.castShadow=!lite;Object.assign(sun.shadow.camera,{left:-1980,right:1980,top:1980,bottom:-1980,near:5,far:5500});sun.shadow.camera.updateProjectionMatrix();
+sun.shadow.mapSize.setScalar(lite?1024:4096);sun.shadow.normalBias=.23;sun.shadow.bias=-.000032;
+r.shadowMap.enabled=!lite;r.shadowMap.type=T.PCFSoftShadowMap;r.shadowMap.autoUpdate=false;r.shadowMap.needsUpdate=true;
+let seq=0,ready=false,model,showPins=true,selected=-1,selection,shadows=!lite;
+const meshes={},pins=[],controls=$('tools'),nav=document.querySelector('nav');
+function alt(x,z){
+ const a=data.dem,h=a.length-1,w=a[0].length-1;
+ let u=T.MathUtils.clamp((x/data.size[0]+1)*w/2,0,w-.001),v=T.MathUtils.clamp((z/data.size[1]+1)*h/2,0,h-.001);
+ const i=Math.floor(u),j=Math.floor(v);u-=i;v-=j;
+ return (a[j][i]*(1-u)+a[j][i+1]*u)*(1-v)+(a[j+1][i]*(1-u)+a[j+1][i+1]*u)*v;
+}
+function labels(){
+ const boxes=[];
+ for(let [el,pt] of pins){
+  let pos=pt.clone().project(cam),x=(pos.x+1)*innerWidth/2,y=(1-pos.y)*innerHeight/2-17;
+  let ok=showPins&&(el!==stairPin||cam.position.distanceTo(pt)<440)&&(!touch||($("card").hidden&&y<innerHeight-(innerHeight<530?105:169)&&!(x>innerWidth-118&&y<335)))&&pos.z<1&&pos.z>0&&x>55&&x<innerWidth-70&&y>35&&y<innerHeight-76&&!(x<(touch?315:350)&&y<(touch?145:170))&&!boxes.some(([u,v])=>Math.abs(x-u)<156&&Math.abs(y-v)<47);
+  el.hidden=!ok;if(ok){el.style.left=x+'px';el.style.top=y+'px';boxes.push([x,y])}
+ }
+}
+function draw(){if(ready&&!frame)frame=requestAnimationFrame(renderOnce)}
+function renderOnce(){
+ frame=0;if(!ready||document.hidden)return;
+ updateResolution();
+ drawn++;
+ const minimum=alt(cam.position.x,cam.position.z)+1.7;
+ if(!walking&&cam.position.y<minimum){cam.position.y=minimum;cam.lookAt(ctl.target)}
+ const dist=ctl.getDistance();
+ cam.near=walking?.06:Math.max(.25,dist*.002);cam.updateProjectionMatrix();
+ scene.fog.density=.00103/(1+dist*.00186);
+ $('needle').style.transform='rotate('+ctl.getAzimuthalAngle()+'rad)';
+ let mpp=dist*.89046/innerHeight,unit=[1,2,5,10,20,50,100,200,500,1000].reduce((a,b)=>Math.abs(b/mpp-88)<Math.abs(a/mpp-88)?b:a);
+ $('scale').textContent=unit+' m';$('scale').style.width=unit/mpp+'px';
+ r.render(scene,cam);if(!walking)labels()
+}
+function resize(){cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();r.setSize(innerWidth,innerHeight);draw()}
+onresize=resize;ctl.addEventListener('change',()=>{motion();draw()});
+document.addEventListener('visibilitychange',draw);
+window.addEventListener('pageshow',resize);
+window.visualViewport?.addEventListener('resize',resize);
+document.addEventListener('gesturestart',e=>{if(e.target===r.domElement)e.preventDefault()},{passive:false});
+function go(target,offset,instant=false){
+ const start=performance.now(),a=ctl.target.clone(),b=cam.position.clone(),end=target.clone().add(offset),id=++seq;
+ const arc=Math.min(285,target.distanceTo(a)*.27);
+ function tick(){if(id!==seq)return;let f=instant?1:Math.min(1,(performance.now()-start)/950);f=f*f*(3-2*f);
+ ctl.target.lerpVectors(a,target,f);cam.position.lerpVectors(b,end,f);cam.position.y+=4*f*(1-f)*arc;ctl.update();if(f<1)requestAnimationFrame(tick);else draw()}
+ tick()
+}
+ctl.addEventListener('start',()=>{seq++;hintOff();$('query').blur()});
+function active(i){[...nav.children].forEach((b,j)=>b.classList.toggle('on',i===j))}
+function icon(path){return '<svg viewBox="0 0 24 24"><path d="'+path+'"/></svg>'}
+const views=[
+['利兹大学',[-166,45,-677],[212,213,175],'M2 9l10-5 10 5-10 5zM6 11v6l6 3 6-3v-6m4-2v8'],
+['市中心',[192,21,110],[216,195,269],'M3 21V9h6v12M9 21V3h8v18m0-11h4v11M2 21h20M12 7h2m-2 4h2m-2 4h2'],
+['火车站',[190,0,725],[-205,202,205],'M5 4h14v14H5zM5 11h14M7 21l2-3m8 3-2-3M8 15h1m6 0h1'],
+['Triangle',[-838,12,-120],[-110,220,75],'M12 3L2 20h20z'],
+['Trinity',[414,7,493],[-80,131,135],'M4 7h16l2 14H2zm5 1V5a3 3 0 0 1 6 0v3'],
+['鸟瞰',[0,0,0],[0,3330,1],'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'],
+['低空漫游',[-58,44,-800],[38,3,100],'M9 4L3 21M15 4l6 17M12 5v2m0 3v3m0 4v4'],
+['钟楼',[-79,63,-764],[107,64,79],'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2']];
+// The walking camera samples the same local metre profile as the GLB treads.
+const route=data.steps.w444572649,range=$('progress'),knots=route.profile;
+const begin=knots[0][0]-1.65,finish=knots[knots.length-1][0];
+let walking=false,runner=0,station=begin,yaw=0,pitch=0,drag=null;
+range.max=route.count;
+function pose(s){
+ station=T.MathUtils.clamp(s,begin,finish);
+ const k=knots.findIndex(p=>p[0]>=station),a=knots[Math.max(0,k-1)],b=knots[Math.max(0,k)];
+ const z=k===0?a[1]+(station-a[0])*.19:T.MathUtils.lerp(a[1],b[1],(station-a[0])/(b[0]-a[0]));
+ const [x,y]=route.start,[u,v]=route.axis,side=.68;
+ cam.position.set(x+station*u-side*v,z+1.57,-y-station*v-side*u);
+ const ang=Math.atan2(v,u)+yaw;
+ ctl.target.copy(cam.position).add(new V(Math.cos(ang),Math.tan(pitch+.015),-Math.sin(ang)).multiplyScalar(9));
+ cam.lookAt(ctl.target);
+ let count=0;while(count<route.count&&route.risers[count][0]<=station)count++;
+ range.value=count;$('stepNumber').textContent=count+' / '+route.count+' 级';
+ if(!runner)$('walk').textContent=station>=finish?'重走':'上行';
+ motion();draw()
+}
+function pauseWalk(){
+ cancelAnimationFrame(runner);runner=0;$('walk').textContent=station>=finish?'重走':'上行'
+}
+function enterWalk(){
+ if(!ready)return;
+ ++seq;pauseWalk();hide();active(-1);hintOff();$('query').blur();$('found').replaceChildren();
+ walking=true;ctl.enabled=false;document.body.classList.add('walking');
+ cam.fov=touch?66:60;yaw=pitch=0;pose(begin);
+ if(location.hash!=='#stairs'){
+  try{history.pushState(null,'','#stairs')}catch{location.hash='stairs'}
+ }
+}
+function exitWalk(){
+ pauseWalk();walking=false;drag=null;ctl.enabled=true;cam.fov=48;
+ document.body.classList.remove('walking');
+ if(location.hash==='#stairs'){
+  try{history.replaceState(null,'','#3')}catch{location.hash='3'}
+ }
+ preset(3)
+}
+$('stairs').onclick=enterWalk;$('walkBack').onclick=exitWalk;
+window.addEventListener('hashchange',()=>{
+ if(!ready)return;
+ if(location.hash==='#stairs'){if(!walking)enterWalk()}
+ else if(walking)exitWalk()
+});
+$('walk').onclick=()=>{
+ if(runner)return pauseWalk();
+ if(station>=finish)station=begin;
+ yaw=pitch=0;let prev=performance.now();
+ function step(now){
+  const dt=Math.max(0,Math.min(.18,(now-prev)/1000));prev=now;
+  pose(station+1.85*dt);
+  if(station>=finish)pauseWalk();else runner=requestAnimationFrame(step)
+ }
+ $('walk').textContent='暂停';runner=requestAnimationFrame(step)
+};
+function seek(value){
+ pauseWalk();yaw=pitch=0;
+ const n=T.MathUtils.clamp(value,0,route.count);
+ pose(n===0?begin:n===route.count?finish:route.risers[n-1][0]+.18)
+}
+range.oninput=()=>seek(Number(range.value));
+r.domElement.addEventListener('pointerdown',e=>{
+ if(!walking||!e.isPrimary)return;
+ pauseWalk();drag=[e.clientX,e.clientY,yaw,pitch];r.domElement.setPointerCapture(e.pointerId)
+});
+r.domElement.addEventListener('pointermove',e=>{
+ if(!drag||!walking||!e.isPrimary)return;
+ yaw=drag[2]+(e.clientX-drag[0])*.005;
+ pitch=T.MathUtils.clamp(drag[3]+(e.clientY-drag[1])*.004,-1.3,1.3);
+ pose(station)
+});
+for(const name of ['pointerup','pointercancel','lostpointercapture'])r.domElement.addEventListener(name,()=>{drag=null});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&walking)pauseWalk()});
+function preset(i,instant=false){
+ if(!ready)return;hide();active(i);
+ $('guide').textContent=i===6?'WASD 移动 · Shift 加速 · 鼠标拖动旋转 · 滚轮缩放':'左键旋转 · 右键平移 · 滚轮缩放 · 单击建筑 · 双击定位 · WASD 移动';
+ let d=new V(...views[i][2]);if(i===5)d.multiplyScalar(Math.max(1.09,.90/cam.aspect));
+ else if(cam.aspect<.9&&i!==6)d.multiplyScalar(Math.min(1.6,.72/cam.aspect));
+ if(i===3){d.set(-110,220,75);if(cam.aspect<.5)d.multiplyScalar(.5/cam.aspect);hintOff()}
+ if(!instant){hintOff();$('query').blur();$('found').replaceChildren()}
+ if(i===0&&cam.aspect<.9){go(new V(-97,46,-731),new V(232,270,245),instant);return}
+ go(new V(...views[i][1]),d,instant);
+}
+views.forEach(([name,p,d,path],i)=>{const b=document.createElement('button');b.innerHTML=icon(path)+name;b.onclick=()=>preset(i);nav.append(b)});
+function tool(title,path,fn,toggle=false){let b=document.createElement('button');b.title=title;b.setAttribute('aria-label',title);b.innerHTML=icon(path);b.onclick=()=>{if(!ready)return;if(toggle)b.classList.toggle('on');fn()};controls.append(b)}
+function zoom(s){go(ctl.target.clone(),cam.position.clone().sub(ctl.target).multiplyScalar(s))}
+tool('放大','M5 12h14M12 5v14',()=>zoom(.64));
+tool('缩小','M5 12h14',()=>zoom(1.56));
+tool('切换地标','M19 10c0 5-7 12-7 12S5 15 5 10a7 7 0 1 1 14 0M14 10a2 2 0 1 1-4 0 2 2 0 1 1 4 0',()=>{showPins=!showPins;draw()},true);
+tool('切换日照阴影','M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1',()=>{sun.castShadow=r.shadowMap.enabled=shadows=!shadows;r.shadowMap.needsUpdate=true;draw()},true);
+tool('植被图层','M12 21v-6M8 17C-1 17 4 8 7 8 6 1 18 1 17 8c5 1 6 9-1 9Z',()=>{for(let n of ['Foliage','Bark'])if(meshes[n])meshes[n].visible=!meshes[n].visible;r.shadowMap.needsUpdate=true;draw()},true);
+$('turn').onclick=()=>{let d=cam.position.clone().sub(ctl.target);go(ctl.target.clone(),new V(0,d.y,Math.hypot(d.x,d.z)))};
+function hide(){
+ $('card').hidden=true;
+ if(selection){scene.remove(selection);selection.geometry.dispose();selection=null}
+ selected=-1;draw()
+}
+$('close').onclick=hide;
+const highlight=new T.MeshBasicMaterial({color:0x65e1cb,opacity:.25,transparent:true,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2,depthWrite:false});
+function select(index,focus=false){
+ if(!ready||index<0)return;
+ hide();selected=index;
+ const [id,name,type,x,y,h,source,mat,z]=data.catalog[index];
+ $('title').textContent=name||'未命名建筑';$('use').textContent=({train_station:'火车站',dormitory:'学生公寓',yes:'一般建筑',university:'大学',house:'住宅',residential:'住宅',school:'学校',apartments:'公寓',office:'办公',commercial:'商业',retail:'零售',civic:'市政',terrace:'联排住宅',hotel:'酒店',church:'教堂'})[type]||type;
+ $('height').textContent=h+' m';$('source').textContent=({height:'OSM 高度',levels:'楼层 × 3.5 m',estimated:'估算'})[source];
+ $('style').textContent=({Portland:'浅色石材',Limestone:'石灰岩',Victorian:'维多利亚式',Mill:'红砖',Campus:'校园红砖',Terrace:'联排红砖',Row:'深色砖墙',Curtain:'玻璃幕墙',Steel:'金属幕墙'})[mat];
+ $('extra').textContent=name==='The Triangle'?'Burley Road · LS3 1JR':name==='Leeds Railway Station'?'另含站棚、铁轨及站台':name==='Parkinson Building'?'钟塔高 57 m':name==='Leeds Town Hall'?'钟塔高 68.6 m':'';
+ $('osm').href='https://www.openstreetmap.org/'+(id[0]==='w'?'way/':'relation/')+id.slice(1);
+ $('card').hidden=false;
+ const xyz=[];
+ for(let [key,table] of Object.entries(data.links)){
+  const i=table.findIndex(t=>t[1]===index);
+  if(i<0||!meshes[key])continue;
+  let g=meshes[key].geometry,attr=g.attributes.position;
+  for(let j=(i?table[i-1][0]:0)*3;j<table[i][0]*3;j++){const k=g.index.getX(j);xyz.push(attr.getX(k),attr.getY(k),attr.getZ(k))}
+ }
+ const geom=new T.BufferGeometry();geom.setAttribute('position',new T.Float32BufferAttribute(xyz,3));
+ selection=new T.Mesh(geom,highlight);scene.add(selection);
+ $('focus').onclick=()=>{active(-1);go(new V(x,z+h*.58,-y),name==='The Triangle'?new V(-145,96,11):new V(82,66,97).multiplyScalar(Math.max(touch?1.5:.85,h/34,type==='train_station'?2.5:0)))};
+ if(focus)$('focus').click();else draw()
+}
+const stairPin=document.createElement('button');
+stairPin.className='pin';stairPin.style.background='#14665a';stairPin.textContent='长阶 ↗';
+stairPin.hidden=true;stairPin.onclick=enterWalk;$('pins').append(stairPin);
+const mid=route.risers[Math.floor(route.count/2)];
+pins.push([stairPin, new V(route.start[0]+mid[0]*route.axis[0],mid[1]+.9,-route.start[1]-mid[0]*route.axis[1])]);
+for(let [name,v] of Object.entries(data.labels)){
+ if(name==='Leeds Railway Station')v=[217,8,719];let btn=document.createElement('button');btn.className='pin';btn.textContent=name;btn.hidden=true;
+ if(name==='Parkinson Building')v[1]+=37;
+ if(name==='Leeds Town Hall')v[1]+=49;
+ btn.onclick=()=>select(data.catalog.findIndex(t=>t[1]===name),true);
+ $('pins').append(btn);pins.push([btn,new V(...v)])
+}
+$('query').oninput=()=>{
+ hide();let term=$('query').value.trim().toLowerCase(),list=$('found');
+ term=({'火车站':'leeds railway station','车站':'leeds railway station','三角':'the triangle','利兹大学':'parkinson building','钟楼':'parkinson building','商场':'trinity leeds'})[term]||term;list.replaceChildren();if(!term)return;
+ if(/长阶|阶梯|台阶|楼梯|stairs|steps|westfield|belle vue|ninety/.test(term)){
+  const b=document.createElement('button');b.textContent='Ninety-Nine Steps · 长阶';b.onclick=enterWalk;list.append(b)
+ }
+ data.catalog.forEach((d,i)=>{if(list.children.length>=5||!d[1].toLowerCase().includes(term))return;
+ const btn=document.createElement('button');btn.textContent=d[1];btn.onclick=()=>{$('query').blur();list.replaceChildren();$('query').value='';select(i,true)};list.append(btn)});
+ if(!list.children.length)list.textContent='未找到建筑，可输入英文名'
+};
+$('query').onkeydown=e=>{if(e.key==='Enter')$('found').firstElementChild?.click()};
+const ray=new T.Raycaster();
+function hit(e,objects){ray.setFromCamera({x:e.clientX/innerWidth*2-1,y:1-2*e.clientY/innerHeight},cam);return ray.intersectObjects(objects,false)[0]}
+let down;
+r.domElement.addEventListener('pointerdown',e=>down=[e.clientX,e.clientY]);
+r.domElement.addEventListener('click',e=>{
+ if(walking||!ready||!down||Math.hypot(e.clientX-down[0],e.clientY-down[1])>4)return;
+ let h=hit(e,Object.values(meshes).filter(m=>data.links[m.material.name]));
+ if(!h)return hide();
+ const table=data.links[h.object.material.name];
+ const link=table.find(t=>t[0]>h.faceIndex);
+ if(link&&link[1]>=0)select(link[1]);else hide()
+});
+r.domElement.ondblclick=e=>{if(walking||!ready)return;let h=hit(e,[meshes.Earth]);if(h){hide();go(h.point,cam.position.clone().sub(ctl.target).multiplyScalar(.56))}};
+window.addEventListener('keydown',e=>{
+ if(walking){
+  if(e.key==='Escape')exitWalk();
+  else if(['w','s','ArrowUp','ArrowDown'].includes(e.key)){
+   e.preventDefault();seek(Number(range.value)+(['w','ArrowUp'].includes(e.key)?1:-1))
+  }
+  return
+ }
+ if(!ready||e.target.tagName==='INPUT')return;
+ if(e.key==='Escape'){hide();return}
+ const key=e.key.toLowerCase(),d=({w:[0,1],s:[0,-1],a:[-1,0],d:[1,0]})[key];if(!d)return;
+ seq++;const dir=cam.getWorldDirection(new V());dir.y=0;dir.normalize();
+ const step=dir.clone().cross(cam.up).multiplyScalar(d[0]).addScaledVector(dir,d[1]).multiplyScalar(e.shiftKey?9:2.4);
+ step.y=alt(cam.position.x+step.x,cam.position.z+step.z)-alt(cam.position.x,cam.position.z);
+ cam.position.add(step);ctl.target.add(step);ctl.update()
+});
+function surround(){
+ if(!data.beyond)return;
+ const grid=data.beyond.field,ny=grid.length-1,nx=grid[0].length-1;
+ const g=new T.PlaneGeometry(data.size[0]*10,data.size[1]*10,nx,ny);
+ g.rotateX(-Math.PI/2);
+ let pos=g.attributes.position;
+ for(let j=0;j<=ny;j++)for(let i=0;i<=nx;i++){
+   let k=j*(nx+1)+i,x=pos.getX(k),z=pos.getZ(k);
+   const edge=Math.max(Math.abs(x/data.size[0]),Math.abs(z/data.size[1]));
+   const mix=T.MathUtils.smoothstep(edge,1,1.27);
+   pos.setY(k,edge<.999?-108:T.MathUtils.lerp(alt(x,z)-2,grid[j][i],mix))
+ }
+ g.computeVertexNormals();
+ const tex=new T.TextureLoader().load('data:image/jpeg;base64,'+data.beyond.jpg,draw);
+ tex.encoding=T.sRGBEncoding;
+ const land=new T.Mesh(g,new T.MeshBasicMaterial({map:tex,side:T.DoubleSide}));
+ scene.add(land);
+}
+async function unpack(){
+ let src=$('binary').textContent;$('binary').remove();
+ const dst=new Uint8Array(Math.floor(src.length*3/4)-(src.endsWith('==')?2:src.endsWith('=')?1:0));
+ for(let i=0;i<src.length;i+=262144){
+  const raw=atob(src.slice(i,i+262144));
+  for(let k=0;k<raw.length;k++)dst[i*.75+k]=raw.charCodeAt(k);
+  if(i%4194304===0)await new Promise(ok=>setTimeout(ok,0))
+ }
+ src=null;
+ if(window.DecompressionStream){
+   try{return await new Response(new Blob([dst]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()}catch{}
+ }
+ return fflate.gunzipSync(dst).buffer
+}
+async function load(){
+ resize();
+ const buffer=await unpack();
+ $('status').textContent='正在绘制利兹地图…';
+ new T.GLTFLoader().parse(buffer,'',g=>{
+  model=g.scene;model.traverse(m=>{if(!m.isMesh)return;
+   let name=m.material.name;meshes[name]=m;
+   if(!m.geometry.attributes.normal){if(!lite)m.geometry.computeVertexNormals();m.material.flatShading=true}
+   if(lite){
+    const original=m.material;
+    m.material=new T.MeshPhongMaterial({name,vertexColors:!!m.geometry.attributes.color,color:original.color,map:original.map,flatShading:!m.geometry.attributes.normal,specular:0x080808,shininess:6});
+    original.dispose();
+   }
+   if(m.material.map)m.material.map.anisotropy=Math.min(lite?2:4,r.capabilities.getMaxAnisotropy());
+   m.material.shadowSide=T.DoubleSide;m.receiveShadow=true;m.castShadow=!['Tarmac','Paint','Pavers','Earth','Kerb','Canal'].includes(name);
+  });
+  surround();scene.add(model);r.shadowMap.needsUpdate=true;ready=true;const startIndex=Number(location.hash.slice(1))||0;if(location.hash==='#stairs')enterWalk();else preset(views[startIndex]?startIndex:0,true);
+  requestAnimationFrame(()=>{$('status').hidden=true;setTimeout(hintOff,4600)})
+ },err=>{$('status').textContent='模型载入失败，请使用支持 WebGL 的浏览器';console.error(err)})
+}
+requestAnimationFrame(()=>load().catch(err=>{$('status').textContent='无法读取模型，请刷新页面';console.error(err)}))
+</script></html>
