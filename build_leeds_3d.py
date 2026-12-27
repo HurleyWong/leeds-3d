@@ -308,6 +308,7 @@ widths = {
 }
 layers = defaultdict(list)
 roads = []
+walkways_raw = []
 markers = []
 trees = []
 for k, t, oid, g in features:
@@ -328,6 +329,8 @@ for k, t, oid, g in features:
         for line in lines(g):
             if not path:
                 roads.append((line, w, h, t))
+            elif h != "steps":
+                walkways_raw.append((line, w, h))
         if "Line" in g.geom_type:
             g = g.buffer(w / 2, quad_segs=3)
         layers["Pavers" if path else "Tarmac"].append(g)
@@ -441,7 +444,13 @@ def paint(im, g, value, inside=0):
 
 # Bake local contrast, paving, kerbs, parks, and contact shadows into albedo.
 def albedo():
-    base = np.asarray(sat, dtype="float32")
+    hi_res_sat = credit.startswith("Esri")
+    sat_sharp = (
+        sat.filter(ImageFilter.UnsharpMask(radius=1.3, percent=130, threshold=3))
+        if hi_res_sat
+        else sat
+    )
+    base = np.asarray(sat_sharp, dtype="float32")
     if credit.startswith(("EOx", "OSM")):
         base = base * 0.59 + [53, 51, 48]
 
@@ -452,14 +461,13 @@ def albedo():
         base[:] *= 1 - v
         base[:] += v * np.array(c, dtype="float32")
 
-    hi_res_sat = credit.startswith("Esri")
-    overlay(grass, (105, 126, 67), 0.24 if hi_res_sat else 0.68)
-    overlay(water, (43, 78, 82), 0.62 if hi_res_sat else 0.92)
-    overlay(street.buffer(1.9, quad_segs=2), (146, 141, 131), 0.35 if hi_res_sat else 0.72)
-    overlay(street.buffer(0.35, quad_segs=2), (193, 185, 163), 0.48 if hi_res_sat else 0.9)
-    overlay(street, (82, 82, 81), 0.52 if hi_res_sat else 1)
-    overlay(paths, (148, 141, 129), 0.42 if hi_res_sat else 0.84)
-    overlay(railbed, (82, 74, 68), 0.65 if hi_res_sat else 0.94)
+    overlay(grass, (102, 126, 64), 0.46 if hi_res_sat else 0.68)
+    overlay(water, (38, 76, 84), 0.86 if hi_res_sat else 0.92)
+    overlay(street.buffer(1.9, quad_segs=2), (148, 143, 133), 0.64 if hi_res_sat else 0.72)
+    overlay(street.buffer(0.35, quad_segs=2), (196, 188, 166), 0.86 if hi_res_sat else 0.9)
+    overlay(street, (78, 80, 81), 0.88 if hi_res_sat else 1)
+    overlay(paths, (152, 145, 132), 0.76 if hi_res_sat else 0.84)
+    overlay(railbed, (82, 74, 68), 0.86 if hi_res_sat else 0.94)
     if mobile:
         # Pre-baked directional shadows avoid a second render pass on mobile GPUs.
         shade = Image.new("L", sat.size)
@@ -494,8 +502,11 @@ def albedo():
         base[:] *= 1 - np.array(
             shadow.filter(ImageFilter.GaussianBlur(scale)), dtype="float32"
         )[:, :, None] * (strength / 255)
-    img = materials.grain(Image.fromarray(base.clip(0, 255).astype("uint8")), 9)
-    img = img.resize((2048, 2048) if mobile else (4096, 4096), 3)
+    img = materials.grain(
+        Image.fromarray(base.clip(0, 255).astype("uint8")),
+        3 if hi_res_sat else 9,
+    )
+    img = img.resize((3072, 3072) if mobile else (4096, 4096), 3)
     img.format = "JPEG"
     return img
 
@@ -1548,6 +1559,71 @@ pins = [
     "Brotherton Library",
     "Leeds General Infirmary",
 ]
+def _export_routes():
+    inner = frame.buffer(-14)
+    speed_map = {
+        "trunk": 11.5,
+        "primary": 10.5,
+        "secondary": 9.2,
+        "tertiary": 8.0,
+        "busway": 8.5,
+        "unclassified": 6.5,
+        "residential": 5.8,
+        "living_street": 4.2,
+    }
+    prio_map = {
+        "trunk": 6,
+        "primary": 5,
+        "secondary": 4,
+        "tertiary": 3,
+        "busway": 3,
+        "unclassified": 2,
+        "residential": 1,
+        "living_street": 1,
+    }
+    car_cand = []
+    for line, w, h, t in roads:
+        if h not in speed_map or t.get("access") in ("private", "no"):
+            continue
+        clipped = line.intersection(inner)
+        for seg in lines(clipped):
+            if seg.length < 48:
+                continue
+            simp = seg.simplify(1.8)
+            coords = list(simp.coords)
+            if len(coords) < 2:
+                continue
+            flat = [round(v, 1) for x, y in coords for v in (x, -y)]
+            oneway = 1 if t.get("oneway") == "yes" else 0
+            lane = 0.0 if oneway else round(min(2.2, max(1.15, w * 0.24)), 2)
+            car_cand.append(
+                (
+                    prio_map[h] * 1000 + seg.length,
+                    [flat, speed_map[h], lane, oneway],
+                )
+            )
+    car_cand.sort(key=lambda item: item[0], reverse=True)
+    traffic = [item[1] for item in car_cand[:145]]
+
+    ped_cand = []
+    for line, w, h in walkways_raw:
+        clipped = line.intersection(inner)
+        for seg in lines(clipped):
+            if seg.length < 24:
+                continue
+            simp = seg.simplify(1.5)
+            coords = list(simp.coords)
+            if len(coords) < 2:
+                continue
+            flat = [round(v, 1) for x, y in coords for v in (x, -y)]
+            bonus = 220 if h in ("pedestrian", "footway") else 0
+            ped_cand.append((bonus + seg.length, flat))
+    ped_cand.sort(key=lambda item: item[0], reverse=True)
+    walkways = [item[1] for item in ped_cand[:180]]
+    return traffic, walkways
+
+
+traffic_routes, walkway_routes = _export_routes()
 meta = dict(
     steps=staircases,
     beyond=surroundings(credit),
@@ -1560,6 +1636,8 @@ meta = dict(
     source=credit,
     dem=np.round(elevation[::8, ::10], 2).tolist(),
     size=[X, Y],
+    traffic=traffic_routes,
+    walkways=walkway_routes,
 )
 if mobile and meta["beyond"]:
     meta["beyond"]["field"] = [row[::3] for row in meta["beyond"]["field"][::4]]
