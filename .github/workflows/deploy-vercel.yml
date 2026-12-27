@@ -81,5 +81,14 @@ jobs:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
         run: |
-          npx --yes vercel@latest pull --yes --environment=production --cwd dist --token="$VERCEL_TOKEN"
-          npx --yes vercel@latest deploy --prod --yes --cwd dist --token="$VERCEL_TOKEN"name: Build & Deploy Leeds 3D to Vercel
+          ORG_ID="$(printf '%s' "$VERCEL_ORG_ID" | tr -d '[:space:]')"
+          PROJ_ID="$(printf '%s' "$VERCEL_PROJECT_ID" | tr -d '[:space:]')"
+          TOKEN="$(printf '%s' "$VERCEL_TOKEN" | tr -d '[:space:]')"
+          if [ -z "$TOKEN" ] || [ -z "$ORG_ID" ] || [ -z "$PROJ_ID" ]; then
+            echo "ERROR: Missing VERCEL_TOKEN, VERCEL_ORG_ID, or VERCEL_PROJECT_ID secret."
+            exit 1
+          fi
+          mkdir -p dist/.vercel
+          printf '{"orgId":"%s","projectId":"%s"}\n' "$ORG_ID" "$PROJ_ID" > dist/.vercel/project.json
+          cd dist
+          npx --yes vercel@latest deploy --prod --yes --token="$TOKEN"
