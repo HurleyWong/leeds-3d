@@ -59,7 +59,7 @@ nav button{padding:0 10px;min-height:38px;font-size:12px}article{top:calc(73px +
 <article id="card" hidden><button id="close" aria-label="关闭">×</button><h2 id="title"></h2><p>建筑类型<b id="use"></b></p><p>主体高度<b id="height"></b></p><p>高度来源<b id="source"></b></p><p>立面示意<b id="style"></b></p><p id="extra"></p><a id="osm" target="_blank" rel="noopener">查看 OpenStreetMap ↗</a><button id="focus">聚焦建筑</button></article>
 <button id="turn" title="恢复正北">N<svg id="needle" viewBox="0 0 24 26" style="stroke:none"><path fill="#b64233" d="M12 0L5 13h14Z"/><path fill="#86999d" d="M12 26L5 13h14Z"/></svg></button>
 <aside id="tools"></aside>
-<details><summary>地图图例</summary><p><i style="background:#995341"></i>砖墙与联排住宅</p><p><i style="background:#caba97"></i>石材建筑</p><p><i style="background:#58798e"></i>玻璃与金属幕墙</p><p><i style="background:#65783d"></i>树冠与绿地</p><p><i style="background:#525455"></i>机动车道</p><p><i style="background:#ada28f"></i>人行铺装</p><p><small>立面与部分高度为估算</small></p></details>
+<details><summary>地图图例</summary><p><i style="background:#995341"></i>砖墙与联排住宅</p><p><i style="background:#caba97"></i>石材建筑</p><p><i style="background:#58798e"></i>玻璃与金属幕墙</p><p><i style="background:#65783d"></i>树冠与绿地</p><p><i style="background:#525455"></i>机动车道</p><p><i style="background:#ada28f"></i>人行铺装</p><p><small>立面与部分高度为估算 · <a id="hdLink" href="/hd" style="color:var(--teal);font-weight:600">切换高清版 ↗</a></small></p></details>
 <button id="stairs" title="The Triangle 后方的 Ninety-Nine Steps"><svg viewBox="0 0 24 24"><path d="M2 20h5v-5h5v-5h5V5h5M3 10l6-6M4 4h5v5"/></svg>长阶漫游</button>
 <section id="walkPanel"><div class="row"><div><strong>Ninety-Nine Steps</strong><small>Westfield Road → Belle Vue Road</small></div><button id="walkBack">返回地图</button></div>
 <div class="row move"><button id="walk">上行</button><input id="progress" type="range" min="0" max="110" value="0" aria-label="所在台阶"><span id="stepNumber"></span></div></section>
@@ -73,17 +73,21 @@ const $=id=>document.getElementById(id),data=__META__,T=THREE,V=T.Vector3,scene=
 $('summary').textContent=data.catalog.length.toLocaleString()+' 栋建筑  ·  '+data.trees.toLocaleString()+' 棵树';
 $('credit').textContent=data.credit;
 const lite=data.mobile, touch=matchMedia('(pointer:coarse)').matches||navigator.maxTouchPoints>0;
-const cam=new T.PerspectiveCamera(48,1,.45,22000),r=new T.WebGLRenderer({antialias:!lite,powerPreference:lite?'default':'high-performance',alpha:false});
+if(!lite){const hl=$('hdLink');if(hl){hl.href='/';hl.textContent='切换标准版 ↗'}}
+const cam=new T.PerspectiveCamera(48,1,.45,22000),r=new T.WebGLRenderer({antialias:!touch,powerPreference:'high-performance',alpha:false});
 let moving=false,settle=0,frame=0,drawn=0;
-function resolution(){const area=innerWidth*innerHeight;
- return Math.min(devicePixelRatio,lite?(moving?1:1.55):1.65,Math.sqrt((lite?(moving?460000:1050000):2900000)/area))}
+function resolution(){
+ const dpr=devicePixelRatio||1,area=innerWidth*innerHeight;
+ if(!touch)return Math.min(dpr,lite?1.85:2);
+ return Math.min(dpr,moving?1.15:1.65,Math.sqrt((moving?620000:1350000)/Math.max(1,area)));
+}
 function updateResolution(){let next=resolution();if(Math.abs(next-r.getPixelRatio())>.04)r.setPixelRatio(next)}
-function motion(){if(!lite)return;clearTimeout(settle);moving=true;settle=setTimeout(()=>{moving=false;draw()},180)}
+function motion(){if(!touch)return;clearTimeout(settle);moving=true;settle=setTimeout(()=>{moving=false;draw()},180)}
 function hintOff(){$('gesture').style.opacity='0'}
 window.addEventListener('error',()=>{if(!$('status').hidden)$('status').textContent='载入异常，请在 Safari 重新打开'});
 r.domElement.addEventListener('webglcontextlost',e=>{e.preventDefault();$('status').hidden=false;$('status').textContent='正在恢复图形显示…'});
 r.domElement.addEventListener('webglcontextrestored',()=>{$('status').hidden=true;draw()});
-document.body.append(r.domElement);r.setPixelRatio(resolution());r.outputEncoding=T.sRGBEncoding;
+document.body.append(r.domElement);r.setPixelRatio(resolution());r.outputEncoding=T.sRGBEncoding;r.toneMapping=T.ACESFilmicToneMapping;r.toneMappingExposure=1.05;
 const sky=document.createElement('canvas');sky.height=512;sky.width=4;
 const ctx=sky.getContext('2d'),grad=ctx.createLinearGradient(0,0,0,512);
 grad.addColorStop(0,'#82b0d2');grad.addColorStop(.44,'#cfdee5');grad.addColorStop(1,'#dce3db');
@@ -94,12 +98,13 @@ const sun=new T.DirectionalLight(0xfff2dc,1.32);
 // Leeds, 15:00 apparent solar time at summer solstice.
 const lat=53.801*Math.PI/180,dec=23.44*Math.PI/180,hour=Math.PI/4;
 sun.position.set(-Math.cos(dec)*Math.sin(hour),Math.sin(lat)*Math.sin(dec)+Math.cos(lat)*Math.cos(dec)*Math.cos(hour),Math.sin(lat)*Math.cos(dec)*Math.cos(hour)-Math.cos(lat)*Math.sin(dec)).multiplyScalar(2400);
-const skylight=new T.HemisphereLight(0xd5e8ff,0xc4a37a,.56);
-scene.add(sun,sun.target,skylight);
+const skylight=new T.HemisphereLight(0xdbeeff,0xbca280,.62);
+const fill=new T.DirectionalLight(0xcfe4ff,.32);fill.position.set(-sun.position.x*.7,900,-sun.position.z*.7);
+scene.add(sun,sun.target,skylight,fill);
 sun.castShadow=!lite;Object.assign(sun.shadow.camera,{left:-1980,right:1980,top:1980,bottom:-1980,near:5,far:5500});sun.shadow.camera.updateProjectionMatrix();
 sun.shadow.mapSize.setScalar(lite?1024:4096);sun.shadow.normalBias=.23;sun.shadow.bias=-.000032;
 r.shadowMap.enabled=!lite;r.shadowMap.type=T.PCFSoftShadowMap;r.shadowMap.autoUpdate=false;r.shadowMap.needsUpdate=true;
-let seq=0,ready=false,model,showPins=true,selected=-1,selection,shadows=!lite;
+let seq=0,ready=false,model,showPins=true,showTraffic=true,selected=-1,selection,shadows=!lite,sim=null,simLoop=0,simLast=0;
 const meshes={},pins=[],controls=$('tools'),nav=document.querySelector('nav');
 function alt(x,z){
  const a=data.dem,h=a.length-1,w=a[0].length-1;
@@ -132,7 +137,7 @@ function renderOnce(){
 }
 function resize(){cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();r.setSize(innerWidth,innerHeight);draw()}
 onresize=resize;ctl.addEventListener('change',()=>{motion();draw()});
-document.addEventListener('visibilitychange',draw);
+document.addEventListener('visibilitychange',()=>{if(document.hidden){cancelAnimationFrame(simLoop);simLoop=0}else{simLast=0;draw();kickSim()}});
 window.addEventListener('pageshow',resize);
 window.visualViewport?.addEventListener('resize',resize);
 document.addEventListener('gesturestart',e=>{if(e.target===r.domElement)e.preventDefault()},{passive:false});
@@ -240,13 +245,14 @@ function preset(i,instant=false){
  go(new V(...views[i][1]),d,instant);
 }
 views.forEach(([name,p,d,path],i)=>{const b=document.createElement('button');b.innerHTML=icon(path)+name;b.onclick=()=>preset(i);nav.append(b)});
-function tool(title,path,fn,toggle=false){let b=document.createElement('button');b.title=title;b.setAttribute('aria-label',title);b.innerHTML=icon(path);b.onclick=()=>{if(!ready)return;if(toggle)b.classList.toggle('on');fn()};controls.append(b)}
+function tool(title,path,fn,toggle=false,initOn=false){let b=document.createElement('button');b.title=title;b.setAttribute('aria-label',title);b.innerHTML=icon(path);if(toggle&&initOn)b.classList.add('on');b.onclick=()=>{if(!ready)return;if(toggle)b.classList.toggle('on');fn()};controls.append(b)}
 function zoom(s){go(ctl.target.clone(),cam.position.clone().sub(ctl.target).multiplyScalar(s))}
 tool('放大','M5 12h14M12 5v14',()=>zoom(.64));
 tool('缩小','M5 12h14',()=>zoom(1.56));
-tool('切换地标','M19 10c0 5-7 12-7 12S5 15 5 10a7 7 0 1 1 14 0M14 10a2 2 0 1 1-4 0 2 2 0 1 1 4 0',()=>{showPins=!showPins;draw()},true);
-tool('切换日照阴影','M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1',()=>{sun.castShadow=r.shadowMap.enabled=shadows=!shadows;r.shadowMap.needsUpdate=true;draw()},true);
-tool('植被图层','M12 21v-6M8 17C-1 17 4 8 7 8 6 1 18 1 17 8c5 1 6 9-1 9Z',()=>{for(let n of ['Foliage','Bark'])if(meshes[n])meshes[n].visible=!meshes[n].visible;r.shadowMap.needsUpdate=true;draw()},true);
+tool('切换地标','M19 10c0 5-7 12-7 12S5 15 5 10a7 7 0 1 1 14 0M14 10a2 2 0 1 1-4 0 2 2 0 1 1 4 0',()=>{showPins=!showPins;draw()},true,true);
+tool('切换日照阴影','M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1',()=>{sun.castShadow=r.shadowMap.enabled=shadows=!shadows;r.shadowMap.needsUpdate=true;draw()},true,shadows);
+tool('植被图层','M12 21v-6M8 17C-1 17 4 8 7 8 6 1 18 1 17 8c5 1 6 9-1 9Z',()=>{for(let n of ['Foliage','Bark'])if(meshes[n])meshes[n].visible=!meshes[n].visible;r.shadowMap.needsUpdate=true;draw()},true,true);
+tool('动态车流与行人','M5 17h14v-5l-2-5H7l-2 5zm2.5-1a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3m9 0a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3',()=>{showTraffic=!showTraffic;if(sim)sim.group.visible=showTraffic;if(showTraffic)kickSim();else{cancelAnimationFrame(simLoop);simLoop=0;draw()}},true,true);
 $('turn').onclick=()=>{let d=cam.position.clone().sub(ctl.target);go(ctl.target.clone(),new V(0,d.y,Math.hypot(d.x,d.z)))};
 function hide(){
  $('card').hidden=true;
@@ -344,8 +350,150 @@ function surround(){
  g.computeVertexNormals();
  const tex=new T.TextureLoader().load('data:image/jpeg;base64,'+data.beyond.jpg,draw);
  tex.encoding=T.sRGBEncoding;
+ tex.anisotropy=Math.min(touch?8:16,r.capabilities.getMaxAnisotropy());
  const land=new T.Mesh(g,new T.MeshBasicMaterial({map:tex,side:T.DoubleSide}));
  scene.add(land);
+}
+function buildPolyline(flat){
+ const pts=[],cum=[0];let total=0;
+ for(let i=0;i<flat.length;i+=2){
+  const x=flat[i],z=flat[i+1];
+  pts.push([x,z]);
+  if(pts.length>1){const p=pts[pts.length-2];total+=Math.hypot(x-p[0],z-p[1]);cum.push(total)}
+ }
+ return {pts,cum,len:total};
+}
+function samplePolyline(pl,dist,dir){
+ const d=dir>0?dist:(pl.len-dist);
+ const c=pl.cum,pts=pl.pts;
+ let lo=0,hi=c.length-1;
+ while(lo<hi-1){const m=(lo+hi)>>1;if(c[m]<=d)lo=m;else hi=m}
+ const span=Math.max(1e-4,c[hi]-c[lo]),t=(d-c[lo])/span;
+ const a=pts[lo],b=pts[hi];
+ const x=a[0]+(b[0]-a[0])*t,z=a[1]+(b[1]-a[1])*t;
+ let dx=b[0]-a[0],dz=b[1]-a[1];
+ const m=Math.hypot(dx,dz)||1;dx/=m;dz/=m;
+ if(dir<0){dx=-dx;dz=-dz}
+ return [x,z,dx,dz];
+}
+function initTraffic(){
+ const roads=(data.traffic||[]).map(t=>({pl:buildPolyline(t[0]),spd:t[1],lane:t[2],oneway:t[3]})).filter(x=>x.pl.len>25);
+ const walks=(data.walkways||[]).map(w=>buildPolyline(w)).filter(x=>x.len>15);
+ if(!roads.length&&!walks.length)return;
+ let seed=53801;const rnd=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296};
+ const group=new T.Group();group.visible=showTraffic;scene.add(group);
+ const dummy=new T.Object3D(),col=new T.Color();
+ const carColors=[0xd9dde0,0x2f3842,0x9aa3ab,0xf0f2f2,0x254466,0x7d2932,0x374c3e,0x585f66,0xc2b69d,0x1d2228];
+ const busColors=[0x5c2d91,0x156b5e,0xb8352e,0x2a5685];
+ const nCars=roads.length?(touch?75:165):0;
+ const carBody=nCars?new T.InstancedMesh(new T.BoxGeometry(1,1,1),new T.MeshStandardMaterial({roughness:.38,metalness:.28}),nCars):null;
+ const carCab=nCars?new T.InstancedMesh(new T.BoxGeometry(1,1,1),new T.MeshStandardMaterial({color:0x253540,roughness:.2,metalness:.35}),nCars):null;
+ const cars=[];
+ if(nCars){
+  carBody.castShadow=false;carBody.receiveShadow=true;
+  carCab.castShadow=false;carCab.receiveShadow=false;
+  const weights=roads.map(r=>r.pl.len*(r.spd/6)),wSum=weights.reduce((a,b)=>a+b,0);
+  const pickRoad=()=>{let u=rnd()*wSum;for(let i=0;i<roads.length;i++){u-=weights[i];if(u<=0)return roads[i]}return roads[roads.length-1]};
+  for(let i=0;i<nCars;i++){
+   const rd=pickRoad(),u=rnd();
+   const isBus=u<.11&&rd.spd>=7.5,isVan=!isBus&&u<.28;
+   const len=isBus?10.6:isVan?5.1:4.25,wid=isBus?2.45:isVan?1.98:1.78,hei=isBus?2.95:isVan?1.65:1.15;
+   const dir=rd.oneway?1:(rnd()<.5?1:-1);
+   const lane=rd.lane*(0.85+rnd()*0.25);
+   col.setHex(isBus?busColors[Math.floor(rnd()*busColors.length)]:carColors[Math.floor(rnd()*carColors.length)]);
+   carBody.setColorAt(i,col);
+   cars.push({rd,d:rnd()*rd.pl.len,dir,spd:rd.spd*(isBus?.78:(0.78+rnd()*0.42)),lane,len,wid,hei,isBus});
+  }
+  carBody.instanceColor.needsUpdate=true;
+  group.add(carBody,carCab);
+ }
+ const pedColors=[0x2c3e50,0x7f3a36,0x3b5949,0xc7a76c,0x495464,0x8b6b4a,0x274c6b,0x6e4766,0xdedbd2,0x33383d];
+ const nPeds=walks.length?(touch?95:230):0;
+ const pedBody=nPeds?new T.InstancedMesh(new T.CylinderGeometry(.17,.23,1.18,6),new T.MeshStandardMaterial({roughness:.82,metalness:0}),nPeds):null;
+ const pedHead=nPeds?new T.InstancedMesh(new T.SphereGeometry(.16,6,5),new T.MeshStandardMaterial({color:0xe5c1a3,roughness:.75,metalness:0}),nPeds):null;
+ const peds=[];
+ if(nPeds){
+  const wLens=walks.map(w=>w.len),pSum=wLens.reduce((a,b)=>a+b,0);
+  const pickWalk=()=>{let u=rnd()*pSum;for(let i=0;i<walks.length;i++){u-=wLens[i];if(u<=0)return walks[i]}return walks[walks.length-1]};
+  for(let i=0;i<nPeds;i++){
+   const pl=pickWalk();
+   col.setHex(pedColors[Math.floor(rnd()*pedColors.length)]);
+   pedBody.setColorAt(i,col);
+   peds.push({pl,d:rnd()*pl.len,dir:rnd()<.5?1:-1,spd:1.1+rnd()*.55,lat:(rnd()-.5)*1.1,phase:rnd()*Math.PI*2});
+  }
+  pedBody.instanceColor.needsUpdate=true;
+  group.add(pedBody,pedHead);
+ }
+ sim={group,cars,carBody,carCab,peds,pedBody,pedHead,dummy,t:0};
+ stepTraffic(0);
+}
+function stepTraffic(dt){
+ if(!sim||!showTraffic)return;
+ sim.t+=dt;const m=sim.dummy;
+ for(let i=0;i<sim.cars.length;i++){
+  const c=sim.cars[i];
+  c.d+=c.spd*dt;
+  if(c.d>c.rd.pl.len){
+   if(c.rd.oneway)c.d-=c.rd.pl.len;
+   else{c.d=c.rd.pl.len-(c.d-c.rd.pl.len);c.dir=-c.dir}
+  }
+  const [px,pz,dx,dz]=samplePolyline(c.rd.pl,c.d,c.dir);
+  // UK left-hand traffic offset: left normal of (dx,dz) in Three.js XZ is (dz, -dx)
+  const x=px+dz*c.lane,z=pz-dx*c.lane;
+  const y0=alt(x,z)+.24;
+  const yaw=Math.atan2(dx,dz);
+  const hBody=c.isBus?c.hei:c.hei*.68;
+  m.position.set(x,y0+hBody*.5,z);
+  m.rotation.set(0,yaw,0);
+  m.scale.set(c.wid,hBody,c.len);
+  m.updateMatrix();
+  sim.carBody.setMatrixAt(i,m.matrix);
+  if(c.isBus){
+   m.position.set(x,y0+c.hei*.72,z);
+   m.scale.set(c.wid*1.02,c.hei*.34,c.len*.86);
+  }else{
+   m.position.set(x-dx*c.len*.06,y0+hBody+c.hei*.34,z-dz*c.len*.06);
+   m.scale.set(c.wid*.86,c.hei*.62,c.len*.52);
+  }
+  m.updateMatrix();
+  sim.carCab.setMatrixAt(i,m.matrix);
+ }
+ if(sim.carBody){sim.carBody.instanceMatrix.needsUpdate=true;sim.carCab.instanceMatrix.needsUpdate=true}
+ for(let i=0;i<sim.peds.length;i++){
+  const p=sim.peds[i];
+  p.d+=p.spd*dt;
+  if(p.d>p.pl.len){p.d=p.pl.len-(p.d-p.pl.len);p.dir=-p.dir}
+  const [px,pz,dx,dz]=samplePolyline(p.pl,p.d,p.dir);
+  const x=px+dz*p.lat,z=pz-dx*p.lat;
+  const bob=Math.abs(Math.sin(sim.t*6.8+p.phase))*.08;
+  const y=alt(x,z)+.16+bob;
+  m.position.set(x,y+.59,z);
+  m.rotation.set(0,Math.atan2(dx,dz),0);
+  m.scale.set(1,1,1);
+  m.updateMatrix();
+  sim.pedBody.setMatrixAt(i,m.matrix);
+  m.position.set(x,y+1.34,z);
+  m.updateMatrix();
+  sim.pedHead.setMatrixAt(i,m.matrix);
+ }
+ if(sim.pedBody){sim.pedBody.instanceMatrix.needsUpdate=true;sim.pedHead.instanceMatrix.needsUpdate=true}
+}
+function kickSim(){
+ if(!ready||!showTraffic||!sim||simLoop||document.hidden)return;
+ simLast=performance.now();
+ function loop(now){
+  simLoop=0;
+  if(!ready||!showTraffic||!sim||document.hidden)return;
+  const elapsed=now-simLast;
+  if(!touch||elapsed>=32){
+   const dt=Math.min(.1,Math.max(0,elapsed/1000));
+   simLast=now;
+   stepTraffic(dt);
+   renderOnce();
+  }
+  simLoop=requestAnimationFrame(loop);
+ }
+ simLoop=requestAnimationFrame(loop);
 }
 async function unpack(){
  let src=$('binary').textContent;$('binary').remove();
@@ -369,15 +517,15 @@ async function load(){
   model=g.scene;model.traverse(m=>{if(!m.isMesh)return;
    let name=m.material.name;meshes[name]=m;
    if(!m.geometry.attributes.normal){if(!lite)m.geometry.computeVertexNormals();m.material.flatShading=true}
-   if(lite){
+   if(lite&&touch){
     const original=m.material;
     m.material=new T.MeshPhongMaterial({name,vertexColors:!!m.geometry.attributes.color,color:original.color,map:original.map,flatShading:!m.geometry.attributes.normal,specular:0x080808,shininess:6});
     original.dispose();
    }
-   if(m.material.map)m.material.map.anisotropy=Math.min(lite?2:4,r.capabilities.getMaxAnisotropy());
+   if(m.material.map)m.material.map.anisotropy=Math.min(touch?8:16,r.capabilities.getMaxAnisotropy());
    m.material.shadowSide=T.DoubleSide;m.receiveShadow=true;m.castShadow=!['Tarmac','Paint','Pavers','Earth','Kerb','Canal'].includes(name);
   });
-  surround();scene.add(model);r.shadowMap.needsUpdate=true;ready=true;const startIndex=Number(location.hash.slice(1))||0;if(location.hash==='#stairs')enterWalk();else preset(views[startIndex]?startIndex:0,true);
+  surround();scene.add(model);initTraffic();r.shadowMap.needsUpdate=true;ready=true;const startIndex=Number(location.hash.slice(1))||0;if(location.hash==='#stairs')enterWalk();else preset(views[startIndex]?startIndex:0,true);kickSim();
   requestAnimationFrame(()=>{$('status').hidden=true;setTimeout(hintOff,4600)})
  },err=>{$('status').textContent='模型载入失败，请使用支持 WebGL 的浏览器';console.error(err)})
 }
