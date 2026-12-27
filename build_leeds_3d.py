@@ -65,6 +65,7 @@ def fetch():
                 r = requests.get(
                     "https://" + host + "/api/interpreter",
                     params={"data": query},
+                    headers={"User-Agent": "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"},
                     timeout=(15, 180),
                 )
                 r.raise_for_status()
@@ -451,13 +452,14 @@ def albedo():
         base[:] *= 1 - v
         base[:] += v * np.array(c, dtype="float32")
 
-    overlay(grass, (105, 126, 67), 0.68)
-    overlay(water, (43, 78, 82), 0.92)
-    overlay(street.buffer(1.9, quad_segs=2), (146, 141, 131), 0.72)
-    overlay(street.buffer(0.35, quad_segs=2), (193, 185, 163), 0.9)
-    overlay(street, (82, 82, 81), 1)
-    overlay(paths, (148, 141, 129), 0.84)
-    overlay(railbed, (82, 74, 68), 0.94)
+    hi_res_sat = credit.startswith("Esri")
+    overlay(grass, (105, 126, 67), 0.24 if hi_res_sat else 0.68)
+    overlay(water, (43, 78, 82), 0.62 if hi_res_sat else 0.92)
+    overlay(street.buffer(1.9, quad_segs=2), (146, 141, 131), 0.35 if hi_res_sat else 0.72)
+    overlay(street.buffer(0.35, quad_segs=2), (193, 185, 163), 0.48 if hi_res_sat else 0.9)
+    overlay(street, (82, 82, 81), 0.52 if hi_res_sat else 1)
+    overlay(paths, (148, 141, 129), 0.42 if hi_res_sat else 0.84)
+    overlay(railbed, (82, 74, 68), 0.65 if hi_res_sat else 0.94)
     if mobile:
         # Pre-baked directional shadows avoid a second render pass on mobile GPUs.
         shade = Image.new("L", sat.size)
@@ -873,7 +875,7 @@ def oriented(p):
     return math.atan2(u[1], u[0])
 
 
-def structure(p, style, z, h, roof, pitched=False, detail=True):
+def structure(p, style, z, h, roof, pitched=False, detail=True, min_h=0.0, roof_h=0.0):
     # Split the roof along its principal ridge, including wall end triangles.
     p = s.orient_polygons(p)
     a = oriented(p)
@@ -883,7 +885,8 @@ def structure(p, style, z, h, roof, pitched=False, detail=True):
     uv = (ext - centre) @ rot.T
     mid = (uv[:, 1].min() + uv[:, 1].max()) / 2
     radius = np.ptp(uv[:, 1]) / 2
-    rise = min(h * 0.32, 3.4, radius * 0.7) if pitched else 0
+    eff_h = max(1.5, h - min_h)
+    rise = min(roof_h if roof_h > 0.3 else eff_h * 0.32, 4.5, radius * 0.72) if pitched else 0
     top = z + h
 
     def lid(xy):
@@ -905,12 +908,12 @@ def structure(p, style, z, h, roof, pitched=False, detail=True):
     xy, f = surface(p)
     if not len(f):
         return
-    plinth = min(float(ground(*ext.T).min()) - 0.36, z - 0.35)
+    plinth = (z + min_h) if min_h > 0.2 else min(float(ground(*ext.T).min()) - 0.36, z - 0.35)
     if not mobile:
         add("Ridge", np.c_[xy, np.full(len(xy), plinth)], f[:, ::-1])
-    floors = max(1, round((h - rise) / 3.45))
+    floors = max(1, round((eff_h - rise) / 3.45))
     if style in ("Terrace", "Row"):
-        floors = max(2, 2 * round((h - rise) / 6.8))
+        floors = max(2, 2 * round((eff_h - rise) / 6.8))
     for ring in [p.exterior, *p.interiors]:
         coords = np.array(ring.coords)
         if rise:
@@ -935,7 +938,7 @@ def structure(p, style, z, h, roof, pitched=False, detail=True):
             length < 1.75, length / bay, np.maximum(1, np.round(length / bay))
         )
         u = np.c_[length * 0, bays, bays, length * 0] / 4 + rand.randrange(4) * 0.25
-        v = (walls[:, :, 2] - z) * (floors / max(0.1, h - rise) / 4)
+        v = (walls[:, :, 2] - (z + min_h)) * (floors / max(0.1, eff_h - rise) / 4)
         if rise:
             v[:, 2:] = floors / 4
         quads(style, walls, np.stack([u, v], axis=2).reshape(-1, 2))
@@ -1307,6 +1310,7 @@ staircases = steps.build(
     palette,
     leafcolors,
 )
+part_items = [(a, q, q.centroid) for l, a, i, q in features if l == "part" and not q.is_empty]
 rand.seed(579)
 before_buildings = totals.copy()
 for k, t, oid, g in features:
@@ -1332,30 +1336,59 @@ for k, t, oid, g in features:
     if title == "Leeds Railway Station":
         mat = "Steel"
         z = station_level + 2.6
+    rshape = t.get("roof:shape", "")  
+    rmat = t.get("roof:material", "")
+    roof_h = number(t.get("roof:height"))
     pitched = (
         mat in ["Terrace", "Row"]
-        or t.get("roof:shape") == "gabled"
-        or (mat in ("Mill", "Victorian") and g.area < 350 and rand.random() < 0.6)
+       or rshape in ("gabled", "hipped", "half-hipped", "pyramidal", "mansard")
+        or (rshape != "flat" and mat in ("Mill", "Victorian") and g.area < 350 and rand.random() < 0.6)
     ) and h > 5
-    roof = rand.choice(
-        ["Slate", "Slate", "Slate", "Clay"]
-        if pitched
-        else ["Zinc", "AsphaltRoof", "Felt", "Felt"]
-    )
+    if rmat in ("slate",):
+        roof = "Slate"
+    elif rmat in ("tile", "clay", "roof_tiles"):    
+        roof = "Clay"
+    elif rmat in ("metal", "zinc", "copper"):    
+        roof = "Zinc"
+    else:    
+        roof = rand.choice(
+            ["Slate", "Slate", "Slate", "Clay"]
+            if pitched
+            else ["Zinc", "AsphaltRoof", "Felt", "Felt"]
+        )
     if title in ("Parkinson Building", "Leeds Civic Hall", "Leeds Town Hall"):
         roof = "Zinc"
     snapshot = totals.copy()
-    if title == "Bridgewater Place":
+    if title != "Leeds Railway Station":
+        bx0, by0, bx1, by1 = g.bounds
         subparts = [
-            (a, q) for l, a, i, q in features if l == "part" and g.contains(q.centroid)
+            (a, q)
+            for a, q, c in part_items
+            if bx0 <= c.x <= bx1 and by0 <= c.y <= by1 and g.contains(c)
         ]
+        if len(subparts) < 2 and title != "Bridgewater Place":
+            subparts = []
     else:
         subparts = []
     if subparts:
         for tags, foot in subparts:
+            ph, psrc = height(tags, foot)
+            if psrc == "estimated":
+                ph = h
+            pmin = number(tags.get("min_height")) or number(tags.get("building:min_level")) * 3.5    
+            if pmin >= ph - 1.5:
+                pmin = 0.0
+            ptags = {**t, **tags, "building": tags.get("building") or tags.get("building:part") or t.get("building", "yes")}    
+            pmat = "Curtain" if title == "Bridgewater Place" else select(ptags, ph, x, y, foot.area)
+            prshape = tags.get("roof:shape", "")
+            ppitched = prshape in ("gabled", "hipped", "half-hipped", "pyramidal") and (ph - pmin) > 4
+            proof_h = number(tags.get("roof:height"))
+            proof = "Zinc" if title == "Bridgewater Place" else ("Slate" if ppitched else roof)
             for poly in polygons(foot):
+                if mobile and title != "Bridgewater Place":
+                    poly = poly.simplify(0.45)
                 structure(
-                    poly, "Curtain", z, height(tags, poly)[0], "Zinc", False, False
+                    poly, pmat, z, ph, proof, ppitched, not mobile, pmin, proof_h
                 )
     else:
         if title == "Leeds Railway Station":
@@ -1374,7 +1407,7 @@ for k, t, oid, g in features:
         for poly in polygons(g):
             if mobile and not major:
                 poly = poly.simplify(0.64)
-            structure(poly, mat, z, h, roof, pitched, not mobile or major)
+            structure(poly, mat, z, h, roof, pitched, not mobile or major, 0.0, roof_h)
     landmark(title, x, y, z, h)
     if title:
         labels[title] = [round(x, 2), round(z + h, 2), round(-y, 2)]
