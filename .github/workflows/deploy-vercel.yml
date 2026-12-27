@@ -1,0 +1,85 @@
+name: Build & Deploy Leeds 3D to Vercel
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'tiles.py'
+      - 'build_leeds_3d.py'
+      - 'build_site.py'
+      - 'steps.py'
+      - 'materials.py'
+      - 'pack.py'
+      - 'viewer.template.html'
+      - 'leeds.osm.json.gz'
+      - 'requirements.txt'
+      - '.github/workflows/deploy-vercel.yml'
+  workflow_dispatch:
+    inputs:
+      refresh_osm:
+        description: '从 Overpass 拉取最新 OSM 数据 (--refresh)'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: deploy-leeds-3d
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Cache imagery & DEM tiles
+        uses: actions/cache@v4
+        with:
+          path: cache
+          key: leeds-3d-tiles-${{ hashFiles('tiles.py') }}
+          restore-keys: |
+            leeds-3d-tiles-
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build 3D models (Mobile & HD)
+        run: |
+          if [ "${{ inputs.refresh_osm }}" = "true" ]; then
+            python build_leeds_3d.py --refresh --mobile
+          else
+            python build_leeds_3d.py --mobile
+          fi
+          python build_leeds_3d.py --hd
+
+      - name: Validate GLB & HTML outputs
+        run: python check_model.py
+
+      - name: Build static dist for Vercel
+        run: python build_site.py dist
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Deploy dist to Vercel Production
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          npx --yes vercel@latest pull --yes --environment=production --cwd dist --token="$VERCEL_TOKEN"
+          npx --yes vercel@latest deploy --prod --yes --cwd dist --token="$VERCEL_TOKEN"name: Build & Deploy Leeds 3D to Vercel
