@@ -9,6 +9,7 @@ import numpy as np
 from scipy.ndimage import gaussian_filter, map_coordinates
 from pyproj import Transformer
 
+UA = {"User-Agent": "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"}
 W, S, E, N = -1.5695, 53.7885, -1.5335, 53.8135
 project = Transformer.from_crs(4326, 3857, always_xy=True)
 left, bottom = project.transform(W, S)
@@ -56,7 +57,7 @@ def mosaic(url, z, extent=1):
                 if path.exists():
                     buf = path.read_bytes()
                 else:
-                    r = requests.get(url.format(z=z, x=x, y=y), timeout=(6, 18))
+                    r = requests.get(url.format(z=z, x=x, y=y), headers=UA, timeout=(6, 18))
                     r.raise_for_status()
                     buf = r.content
                 im = Image.open(io.BytesIO(buf)).convert("RGB")
@@ -85,6 +86,11 @@ def satellite():
             os.getenv("LEEDS_XYZ"),
             int(os.getenv("LEEDS_Z", "18")),
             os.getenv("LEEDS_CREDIT", "Custom XYZ"),
+        ),
+        (
+            "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+            17,
+            "Esri World Imagery z17",
         ),
         (
             "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2025_3857/default/g/{z}/{y}/{x}.jpg",
@@ -138,17 +144,20 @@ if __name__ == "__main__":
 
 
 def surroundings(label):
-    if not label.startswith("EOx"):
+    if not label.startswith(("EOx", "Esri")):
         return None
     import base64
 
     try:
-        year = label[-4:]
-        url = (
-            "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-"
-            + year
-            + "_3857/default/g/{z}/{y}/{x}.jpg"
-        )
+        if label.startswith("Esri"):
+            url = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+        else:
+            year = label[-4:]
+            url = (
+                "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-"
+                + year
+                + "_3857/default/g/{z}/{y}/{x}.jpg"
+            )
         im, rect = mosaic(url, 13, 5)
         rgb = np.array(im.resize((1024, 1024), 3, box=rect), dtype=float)
         image = Image.fromarray((rgb * 0.73 + 37).astype("uint8"))
