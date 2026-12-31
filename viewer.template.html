@@ -64,7 +64,7 @@ nav button{padding:0 10px;min-height:38px;font-size:12px}article{top:calc(73px +
 <section id="walkPanel"><div class="row"><div><strong>Ninety-Nine Steps</strong><small>Westfield Road → Belle Vue Road</small></div><button id="walkBack">返回地图</button></div>
 <div class="row move"><button id="walk">上行</button><input id="progress" type="range" min="0" max="110" value="0" aria-label="所在台阶"><span id="stepNumber"></span></div></section>
 <nav></nav><div id="gesture">单指旋转　双指缩放或平移　轻点查建筑</div><div id="scale"></div><div id="status">正在载入三维地图…</div>
-<footer><span><a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a> · <a id="credit" href="https://cloudless.eox.at/"></a> · <a href="https://registry.opendata.aws/dataforgood-fb-forests/">Meta / WRI CHM</a> · Mapzen</span><span id="guide">左键旋转 · 右键平移 · 滚轮缩放 · 单击建筑 · 双击定位 · WASD 移动</span></footer>
+<footer><span><a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a> · <a id="credit" href="https://www.arcgis.com/"></a> · <a href="https://environment.data.gov.uk/">UK EA 1m LiDAR</a></span><span id="guide">左键旋转 · 右键平移 · 滚轮缩放 · 单击建筑 · 双击定位 · WASD 移动</span></footer>
 </div>
 __VENDOR__
 <script id="binary" type="application/octet-stream">__GLB__</script>
@@ -92,7 +92,18 @@ const sky=document.createElement('canvas');sky.height=512;sky.width=4;
 const ctx=sky.getContext('2d'),grad=ctx.createLinearGradient(0,0,0,512);
 grad.addColorStop(0,'#82b0d2');grad.addColorStop(.44,'#cfdee5');grad.addColorStop(1,'#dce3db');
 ctx.fillStyle=grad;ctx.fillRect(0,0,4,512);
-scene.background=new T.CanvasTexture(sky);scene.background.encoding=T.sRGBEncoding;scene.fog=new T.FogExp2(0xc5d7e1,.00055);
+scene.background=new T.CanvasTexture(sky);scene.background.encoding=T.sRGBEncoding;scene.fog=new T.FogExp2(0xc5d7e1,.00042);
+if(!lite){
+ const pmrem=new T.PMREMGenerator(r),envScene=new T.Scene();
+ const dome=new T.Mesh(new T.SphereGeometry(40,24,16),new T.MeshBasicMaterial({map:scene.background,side:T.BackSide}));
+ envScene.add(dome);
+ const sunGlow=new T.Mesh(new T.SphereGeometry(3.2,12,12),new T.MeshBasicMaterial({color:0xfff7e4}));
+ sunGlow.position.set(-16,18,14);envScene.add(sunGlow);
+ const groundDisc=new T.Mesh(new T.CircleGeometry(40,24),new T.MeshBasicMaterial({color:0x6e6a62}));
+ groundDisc.rotation.x=-Math.PI/2;groundDisc.position.y=-2;envScene.add(groundDisc);
+ scene.environment=pmrem.fromScene(envScene,.03).texture;
+ pmrem.dispose();
+}
 const ctl=new T.OrbitControls(cam,r.domElement);ctl.maxPolarAngle=1.518;ctl.minDistance=8;ctl.maxDistance=8700;ctl.screenSpacePanning=false;ctl.zoomSpeed=1.15;ctl.rotateSpeed=touch?.56:.7;
 const sun=new T.DirectionalLight(0xfff2dc,1.32);
 // Leeds, 15:00 apparent solar time at summer solstice.
@@ -266,9 +277,9 @@ function select(index,focus=false){
  hide();selected=index;
  const [id,name,type,x,y,h,source,mat,z]=data.catalog[index];
  $('title').textContent=name||'未命名建筑';$('use').textContent=({train_station:'火车站',dormitory:'学生公寓',yes:'一般建筑',university:'大学',house:'住宅',residential:'住宅',school:'学校',apartments:'公寓',office:'办公',commercial:'商业',retail:'零售',civic:'市政',terrace:'联排住宅',hotel:'酒店',church:'教堂'})[type]||type;
- $('height').textContent=h+' m';$('source').textContent=({height:'OSM 高度',levels:'楼层 × 3.5 m',estimated:'估算'})[source];
- $('style').textContent=({Portland:'浅色石材',Limestone:'石灰岩',Victorian:'维多利亚式',Mill:'红砖',Campus:'校园红砖',Terrace:'联排红砖',Row:'深色砖墙',Curtain:'玻璃幕墙',Steel:'金属幕墙'})[mat];
- $('extra').textContent=name==='The Triangle'?'Burley Road · LS3 1JR':name==='Leeds Railway Station'?'另含站棚、铁轨及站台':name==='Parkinson Building'?'钟塔高 57 m':name==='Leeds Town Hall'?'钟塔高 68.6 m':'';
+ $('height').textContent=h+' m';$('source').textContent=({height:'OSM 实测高度',lidar:'英国 1m LiDAR 实测',levels:'楼层 × 3.5 m',estimated:'估算'})[source]||source;
+ $('style').textContent=({Portland:'浅色石材',Limestone:'约克郡石灰岩',Victorian:'维多利亚红砖',Mill:'工业红砖',Campus:'校园红砖',Terrace:'联排红砖',Row:'深色砖墙',Curtain:'玻璃幕墙',Steel:'金属幕墙',Corten:'耐候钢幕墙',Arena:'菱形金属幕墙'})[mat]||mat;
+ $('extra').textContent=name==='The Triangle'?'Burley Road · LS3 1JR':name==='Leeds Railway Station'?'另含拱形站棚、铁轨及站台':name==='Parkinson Building'?'钟塔高 57 m · 柱廊与台阶':name==='Leeds Town Hall'?'钟塔高 68.6 m · 科林斯柱廊':name==='Corn Exchange'?'维多利亚椭圆穹顶地标':name==='Broadcasting Tower'?'RIBA 获奖耐候钢建筑 · 70 m':name==='Altus House'?'利兹最高建筑 · 114.3 m':'';
  $('osm').href='https://www.openstreetmap.org/'+(id[0]==='w'?'way/':'relation/')+id.slice(1);
  $('card').hidden=false;
  const xyz=[];
@@ -522,7 +533,12 @@ async function load(){
     m.material=new T.MeshPhongMaterial({name,vertexColors:!!m.geometry.attributes.color,color:original.color,map:original.map,flatShading:!m.geometry.attributes.normal,specular:0x080808,shininess:6});
     original.dispose();
    }
-   if(m.material.map)m.material.map.anisotropy=Math.min(touch?8:16,r.capabilities.getMaxAnisotropy());
+   const maxAniso=Math.min(touch?8:16,r.capabilities.getMaxAnisotropy());
+   for(const slot of ['map','normalMap','roughnessMap','metalnessMap','aoMap']){if(m.material[slot])m.material[slot].anisotropy=maxAniso}
+   if(!lite&&m.material.isMeshStandardMaterial){
+    m.material.envMapIntensity=['Canal','Sky'].includes(name)?1.45:['Curtain','Steel','TrainShed','Patina','Gold','Arena'].includes(name)?1.15:['Earth','AerialRoof'].includes(name)?0.32:0.55;
+    if(m.material.normalScale)m.material.normalScale.set(1.15,1.15);
+   }
    m.material.shadowSide=T.DoubleSide;m.receiveShadow=true;m.castShadow=!['Tarmac','Paint','Pavers','Earth','Kerb','Canal'].includes(name);
   });
   surround();scene.add(model);initTraffic();r.shadowMap.needsUpdate=true;ready=true;const startIndex=Number(location.hash.slice(1))||0;if(location.hash==='#stairs')enterWalk();else preset(views[startIndex]?startIndex:0,true);kickSim();

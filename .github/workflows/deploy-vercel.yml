@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'tiles.py'
+      - 'lidar.py'
       - 'build_leeds_3d.py'
       - 'build_site.py'
       - 'steps.py'
@@ -46,7 +47,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: cache
-          key: leeds-3d-tiles-${{ hashFiles('tiles.py') }}
+          key: leeds-3d-tiles-${{ hashFiles('tiles.py', 'lidar.py') }}
           restore-keys: |
             leeds-3d-tiles-
 
@@ -54,6 +55,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install rasterio || true
 
       - name: Build 3D models (Mobile & HD)
         run: |

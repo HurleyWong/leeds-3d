@@ -11,3 +11,8 @@ dist/
 *.log
 *.pem
 *.key
+cache/lidar/*.tif
+cache/aerial/*.jpg
+cache/fc4a6c687c/
+blender/*.blend1
+npm-cache/

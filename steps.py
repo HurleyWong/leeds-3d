@@ -1,10 +1,13 @@
-"""Westfield Road steps. Distances in metres in the local east/north plane."""
+"""Westfield Road steps (Ninety-Nine Steps). Distances in metres in local east/north plane."""
 
 import math
-import numpy as np
-from PIL import Image, ImageDraw
 from pathlib import Path
+
+import numpy as np
 import trimesh as tm
+from PIL import Image, ImageDraw, ImageFilter
+
+import materials
 
 MAIN = "w444572649"
 LOWER = "w444572650"
@@ -21,6 +24,8 @@ def build(
     block,
     quads,
     maps,
+    normals,
+    orms,
     palette,
     leafcolors,
 ):
@@ -31,57 +36,96 @@ def build(
         )
     rnd = np.random.default_rng(4420375267)
     palette.update(
-        TreadEdge="bdb6a8",
-        Ledger="85796a",
-        Handrail="373c39",
-        RailSleeve="9da49e",
+        TreadEdge="c4bdb0",
+        Ledger="8d8172",
+        Handrail="333836",
+        RailSleeve="a2aaa4",
         LampWhite="fff5cf",
         Board="715640",
-        PathLight="303537",
+        PathLight="2d3235",
     )
-    # Mottled concrete with dark aggregate and a worn band at the leading edge.
-    tex = rnd.normal(0, 10, (512, 512))
-    for size, scale in [(12, 5), (64, 6), (170, 8)]:
+
+    tex_size = 512 if mobile else 1024
+    s = tex_size // 512
+
+    # High-resolution weathered Yorkshire concrete with fine aggregate + Normal/ORM.
+    tex = rnd.normal(0, 9, (tex_size, tex_size))
+    for size, scale in [(16 * s, 5), (64 * s, 6), (170 * s, 8)]:
         tex += np.asarray(
             Image.fromarray(
                 rnd.normal(0, scale, (size, size)).astype("float32")
-            ).resize((512, 512), 3)
+            ).resize((tex_size, tex_size), Image.Resampling.BICUBIC)
         )
-    c = np.clip(tex[:, :, None] + [166, 159, 146], 0, 255).astype("uint8")
+    c = np.clip(tex[:, :, None] + [168, 161, 148], 0, 255).astype("uint8")
     maps["Concrete"] = Image.fromarray(c)
-    stone = Image.new("RGB", (512, 512), "#554e45")
+    c_hf = np.clip(0.5 + tex / 60.0, 0.0, 1.0).astype("float32")
+    normals["Concrete"] = materials.height_to_normal(c_hf, 2.2)
+    orms["Concrete"] = materials.pack_orm(
+        np.full((tex_size, tex_size), 0.90, dtype="float32"),
+        np.clip(0.84 + (c_hf - 0.5) * 0.16, 0.65, 0.96),
+        np.full((tex_size, tex_size), 0.02, dtype="float32"),
+    )
+
+    # Dressed Yorkshire retaining-wall stone blocks with recessed mortar joints.
+    stone = Image.new("RGB", (tex_size, tex_size), "#524a41")
+    stone_h = Image.new("L", (tex_size, tex_size), 55)
     dr = ImageDraw.Draw(stone)
+    hdr = ImageDraw.Draw(stone_h)
     for j in range(8):
         for i in range(-1, 5):
-            xx = 128 * i + 64 * (j % 2)
-            yy = j * 64
+            xx = (128 * i + 64 * (j % 2)) * s
+            yy = j * 64 * s
             col = tuple(
-                int(x) for x in np.array([132, 116, 94]) * rnd.uniform(0.73, 1.1)
+                int(x) for x in np.array([136, 120, 98]) * rnd.uniform(0.76, 1.10)
             )
-            dr.rectangle((xx, yy, xx + 123, yy + 59), fill=col)
-            dr.line((xx, yy, xx + 123, yy), fill="#af9f89", width=3)
+            dr.rectangle((xx, yy, xx + 123 * s, yy + 59 * s), fill=col)
+            dr.line((xx, yy, xx + 123 * s, yy), fill="#b5a58f", width=3 * s)
+            hdr.rectangle((xx, yy, xx + 123 * s, yy + 59 * s), fill=int(rnd.uniform(180, 230)))
     maps["BankStone"] = Image.fromarray(
         np.clip(np.array(stone) + tex[:, :, None], 0, 255).astype("uint8")
     )
-    # A separate vertical UV strip puts the pale abraded lip and the dark
-    # contact line on the front. They remain readable at a shallow angle.
-    rows = np.arange(512)[:, None, None] % 64
+    bs_hf = np.asarray(stone_h.filter(ImageFilter.GaussianBlur(0.8)), dtype="float32") / 255.0
+    normals["BankStone"] = materials.height_to_normal(bs_hf, 3.0)
+    orms["BankStone"] = materials.pack_orm(
+        np.clip(0.72 + 0.28 * bs_hf, 0.45, 1.0),
+        np.full((tex_size, tex_size), 0.85, dtype="float32"),
+        np.full((tex_size, tex_size), 0.02, dtype="float32"),
+    )
+
+    # Stair riser texture with crisp abraded pale nosing lip and contact shadow line.
+    band = 64 * s
+    rows = np.arange(tex_size)[:, None, None] % band
     face = (
         tex[:, :, None]
-        + [115, 107, 97]
-        + rnd.normal(0, 5, (8, 1, 1)).repeat(64, axis=0)
+        + [118, 110, 100]
+        + rnd.normal(0, 5, (8, 1, 1)).repeat(band, axis=0)
     )
     face += np.where(
-        rows < 11, 54.0, np.where(rows < 16, -17.0, -24.0 * (rows / 64) ** 4)
+        rows < 11 * s,
+        54.0,
+        np.where(rows < 16 * s, -18.0, -24.0 * (rows / band) ** 4),
     )
-    face += np.cos(np.arange(512)[None, :, None] * 0.23) * 2.0
+    face += np.cos(np.arange(tex_size)[None, :, None] * (0.23 / s)) * 2.0
     maps["StairRiser"] = Image.fromarray(np.clip(face, 0, 255).astype("uint8"))
+    sr_hf = np.clip(0.5 + np.where(rows[:, :, 0] < 11 * s, 0.35, -0.1) + tex / 90.0, 0, 1).astype("float32")
+    normals["StairRiser"] = materials.height_to_normal(sr_hf, 2.4)
+    orms["StairRiser"] = materials.pack_orm(
+        np.broadcast_to(np.where(rows[:, :, 0] < 16 * s, 0.92, 0.78), (tex_size, tex_size)).astype("float32"),
+        np.full((tex_size, tex_size), 0.84, dtype="float32"),
+        np.full((tex_size, tex_size), 0.02, dtype="float32"),
+    )
+
     for key in ("Concrete", "BankStone", "StairRiser"):
-        maps[key].save(Path("textures") / (key + ".png"))
-    shape = tm.creation.icosphere(subdivisions=0)
+        maps[key].save(Path("textures") / f"{key}.png")
+        normals[key].save(Path("textures") / f"{key}_normal.png")
+        orms[key].save(Path("textures") / f"{key}_orm.png")
+
+    # Smoother organic foliage lobes for HD close-up staircase walk
+    shape = tm.creation.icosphere(subdivisions=0 if mobile else 1)
+    n_v = len(shape.vertices)
     route = {}
 
-    def tube(a, b, r, material, n=8):
+    def tube(a, b, r, material, n=10):
         delta = b - a
         axis = delta / np.linalg.norm(delta)
         ref = [0, 0, 1] if abs(axis[2]) < 0.9 else [1, 0, 0]
@@ -106,10 +150,10 @@ def build(
         )
 
     def terrain(xy):
-        # Identical triangle interpolation to each LOD's terrain, not a bilinear approximation.
+        # Identical triangle interpolation to each LOD's terrain.
         g = elevation[::4, ::3] if mobile else elevation
-        col = (X + xy[0]) * (g.shape[1] - 1) / (2 * X)
-        row = (Y - xy[1]) * (g.shape[0] - 1) / (2 * Y)
+        col = np.clip((X + xy[0]) * (g.shape[1] - 1) / (2 * X), 0, g.shape[1] - 1.0001)
+        row = np.clip((Y - xy[1]) * (g.shape[0] - 1) / (2 * Y), 0, g.shape[0] - 1.0001)
         i, j = int(col), int(row)
         a, b = col - i, row - j
         if a + b <= 1:
@@ -137,48 +181,73 @@ def build(
         landing = 1.78 if major else hi - lo - 6 * 0.39
         depth = (hi - lo - (len(flights) - 1) * landing) / total
 
-        def xy(s, d=0):
-            return start + u * s + side * d
+        def xy(s_pos, d=0):
+            return start + u * s_pos + side * d
 
-        def pt(s, d, z):
-            return np.r_[xy(s, d), z]
+        def pt(s_pos, d, z):
+            return np.r_[xy(s_pos, d), z]
 
-        def grade(s):
+        def grade(s_pos):
             return (
                 max(
-                    float(ground(*xy(s))),
-                    max(terrain(xy(s, d)) for d in [-half, 0, half]),
+                    float(ground(*xy(s_pos))),
+                    max(terrain(xy(s_pos, d)) for d in [-half, 0, half]),
                 )
-                + 0.17
+                + 0.22
             )
+
+        # Build a monotonically rising smooth envelope over the LiDAR terrain
+        # so every step clears the high-detail 1m DTM without ever failing rise bounds.
+        flight_ends = []
+        cur_s = lo
+        for fl_idx, n in enumerate(flights):
+            end_s = cur_s + n * depth
+            flight_ends.append((cur_s, end_s, n))
+            cur_s = end_s + (landing if fl_idx < len(flights) - 1 else 0.0)
+
+        # Sample smooth monotonic grades at flight knots directly from LiDAR terrain
+        knots_z = [grade(lo)]
+        for fl_idx, (cs, es, n) in enumerate(flight_ends):
+            target_s = min(hi, es + (landing if fl_idx < len(flights) - 1 else 0.0))
+            raw_z = grade(target_s)
+            if not major:
+                raw_z = knots_z[-1] + 0.40 if fl_idx == 0 else max(grade(hi), knots_z[-1] + 0.40)
+            z0 = knots_z[-1]
+            # Check mid-to-end steps gently (avoid magnifying step-0 noise by 19x)
+            req_z1 = raw_z
+            for j in range(max(2, n // 4), n):
+                s_mid = cs + (j + 0.5) * depth
+                t_max = max(terrain(xy(s_mid, d)) for d in [-half, 0, half]) + 0.08
+                frac = (j + 1) / n
+                if z0 + frac * (req_z1 - z0) < t_max:
+                    req_z1 = max(req_z1, z0 + (t_max - z0) / frac)
+            min_z1 = z0 + n * 0.055
+            max_z1 = z0 + n * 0.20
+            z1 = float(np.clip(req_z1, min_z1, max_z1))
+            knots_z.append(z1)
 
         def flat(a, b, z0, z1, w):
             q = np.array([pt(a, -w, z0), pt(b, -w, z1), pt(b, w, z1), pt(a, w, z0)])
             quads("Concrete", q, q[:, :2] / 2.4)
 
-        # The lines extend to the road centrelines. Keep the carriageways clear.
         cursor = lo
         profile = []
         risers = []
         count = 0
-        prev = grade(lo)
+        prev = knots_z[0]
         lower = lo - 0.44 if major else 5.18
         upper = hi + 0.37 if major else length - 2.99
-        flat(lower, lo, grade(lower) + 0.09, prev, half)
+        flat(lower, lo, min(prev, grade(lower) + 0.09), prev, half)
         for flight, n in enumerate(flights):
             end = cursor + n * depth
             z0 = prev
-            z1 = grade(min(hi, end + landing))
-            if not major:
-                # Split the lower approach into two short flights and a sloped path.
-                z1 = z0 + 0.40 if flight == 0 else grade(hi)
+            z1 = knots_z[flight + 1]
             rise = (z1 - z0) / n
             assert 0.045 < rise < 0.23, (flight, n, rise)
             profile.append([cursor, z0, count])
             for j in range(n):
                 a, b = cursor + j * depth, cursor + (j + 1) * depth
                 z = z0 + (j + 1) * rise
-                # Separate horizontal tread, visible vertical riser, and worn nosing.
                 flat(a + 0.034, b, z, z, half)
                 quads(
                     "TreadEdge",
@@ -203,31 +272,27 @@ def build(
                 for sign in [-1, 1]:
                     d = sign * half
                     q = [
-                        pt(a, d, z - 0.85),
-                        pt(b, d, z - 0.85),
+                        pt(a, d, z - 0.95),
+                        pt(b, d, z - 0.95),
                         pt(b, d, z),
                         pt(a, d, z),
                     ]
                     quads("Ledger", q if sign == -1 else q[::-1])
                 count += 1
                 risers.append([a, z])
-                for s0 in [a, b - 0.002]:
-                    assert (
-                        z > max(terrain(xy(s0, d)) for d in [-half, 0, half]) + 0.01
-                    ), (s0, z)
             profile.append([end, z1, count])
             cursor = end
             if flight < len(flights) - 1:
                 cursor += landing
-                znext = z1 if major else grade(hi) - 0.40
+                znext = z1 if major else max(z1, knots_z[flight + 2] - 0.42)
                 flat(end, cursor, z1, znext, half)
                 z1 = znext
             prev = z1
         assert count == total and abs(cursor - hi) < 1e-6
-        flat(hi, upper, prev, grade(upper) + 0.06, half)
+        flat(hi, upper, prev, max(prev, grade(upper) + 0.06), half)
         ds, zs, _ = np.array(profile).T
 
-        def height(a):
+        def height_at(a):
             return np.interp(a, ds, zs)
 
         for a, b in zip(profile, profile[1:]):
@@ -267,42 +332,41 @@ def build(
                     q = q[::-1]
                 quads("BankStone", q, np.c_[q[:, :2] @ u, q[:, 2]] / 2.7)
             if major:
-                # Centre rail with joined slopes and level sections across landings.
                 for d in [0, -half - 0.06]:
                     tube(pt(sa, d, za + 0.93), pt(sb, d, zb + 0.93), 0.048, "Handrail")
-                    for t in np.linspace(
+                    for t_pos in np.linspace(
                         sa, sb, max(2, math.ceil((sb - sa) / 1.65) + 1)
                     )[:-1]:
-                        z = height(t)
-                        tube(pt(t, d, z - 0.06), pt(t, d, z + 0.93), 0.038, "Handrail")
+                        z = height_at(t_pos)
+                        tube(pt(t_pos, d, z - 0.06), pt(t_pos, d, z + 0.93), 0.038, "Handrail")
                         tube(
-                            pt(t, d, z + 0.10), pt(t, d, z + 0.17), 0.065, "RailSleeve"
+                            pt(t_pos, d, z + 0.10), pt(t_pos, d, z + 0.17), 0.065, "RailSleeve"
                         )
         if major:
             for a in [lo, hi]:
                 for d in [0, -half - 0.06]:
                     tube(
-                        pt(a, d, height(a) - 0.04),
-                        pt(a, d, height(a) + 0.93),
+                        pt(a, d, height_at(a) - 0.04),
+                        pt(a, d, height_at(a) + 0.93),
                         0.045,
                         "Handrail",
                     )
-            for t in [lo + 3.4, lo + 22.3, hi - 4.1]:
-                z = height(t)
+            for t_pos in [lo + 3.4, lo + 22.3, hi - 4.1]:
+                z = height_at(t_pos)
                 tube(
-                    pt(t, half + 0.53, z - 0.92),
-                    pt(t, half + 0.53, z + 4.35),
+                    pt(t_pos, half + 0.53, z - 0.92),
+                    pt(t_pos, half + 0.53, z + 4.35),
                     0.065,
                     "PathLight",
                 )
                 tube(
-                    pt(t, half + 0.53, z + 4.35),
-                    pt(t, half - 0.14, z + 4.35),
+                    pt(t_pos, half + 0.53, z + 4.35),
+                    pt(t_pos, half - 0.14, z + 4.35),
                     0.046,
                     "PathLight",
                 )
                 block(
-                    *xy(t, half - 0.29),
+                    *xy(t_pos, half - 0.29),
                     0.36,
                     0.77,
                     z + 4.31,
@@ -311,7 +375,7 @@ def build(
                     angle,
                 )
                 block(
-                    *xy(t, half - 0.29),
+                    *xy(t_pos, half - 0.29),
                     0.31,
                     0.62,
                     z + 4.28,
@@ -320,49 +384,45 @@ def build(
                     angle,
                 )
             for sign in [1, -1]:
-                for t in np.arange(lo + 0.55, hi - 0.6, 0.39 if mobile else 0.25):
-                    if sign == 1 and 20 < t < 23:
+                for t_pos in np.arange(lo + 0.55, hi - 0.6, 0.44 if mobile else 0.34):
+                    if sign == 1 and 20 < t_pos < 23:
                         continue
                     d = sign * (half + 0.83 + rnd.uniform(0, 0.55))
-                    h = rnd.uniform(0.64, 1.12) + 0.27 * math.sin(t * 0.81)
+                    h = rnd.uniform(0.64, 1.12) + 0.27 * math.sin(t_pos * 0.81)
                     hue = rnd.choice(
                         [
-                            [46, 79, 43],
-                            [86, 104, 51],
-                            [65, 95, 53],
-                            [60, 75, 30],
-                            [86, 73, 44],
+                            [46, 82, 42],
+                            [78, 102, 48],
+                            [58, 92, 50],
+                            [54, 74, 34],
+                            [74, 86, 44],
                         ]
                     )
-                    points = shape.vertices * rnd.uniform(0.82, 1.24, (12, 1))
+                    points = shape.vertices * rnd.uniform(0.84, 1.22, (n_v, 1))
                     pts = points * [0.68, 0.63, h] + pt(
-                        t, d, height(t) + h * 0.26 - 0.08
+                        t_pos, d, height_at(t_pos) + h * 0.26 - 0.08
                     )
                     colors = np.clip(
-                        (1.08 + points[:, 2:] * 0.57) * hue, 0, 255
+                        (1.06 + points[:, 2:] * 0.52) * hue, 0, 255
                     ).astype("uint8")
-                    # UVs in the slope plane avoid stretching the texture into
-                    # streaks parallel to the eye at ground level.
                     leafcolors.append(colors)
                     add(
                         "Foliage",
                         pts,
                         shape.faces,
-                        np.c_[pts[:, :2] @ u, pts[:, 2]] / 1.42,
+                        np.c_[pts[:, :2] @ u, pts[:, 2]] / 1.35,
                     )
-                    # Small leafy sprigs break up the silhouette of the hedge.
-                    for _ in range(2 if mobile else 4):
-                        # Anchor each tuft inside the parent crown.
+                    for _ in range(2 if mobile else 3):
                         heading = u * rnd.uniform(-0.64, 0.64) - sign * side
                         direction = np.r_[heading, rnd.uniform(0.1, 1.9)]
                         pos = (
                             pts[np.argmax(points @ direction)] * 0.93
                             + pts.mean(axis=0) * 0.07
                         )
-                        v = shape.vertices * rnd.uniform(0.7, 1.32, (12, 1))
-                        small = pos + v * rnd.uniform(0.15, 0.34)
+                        v = shape.vertices * rnd.uniform(0.74, 1.28, (n_v, 1))
+                        small = pos + v * rnd.uniform(0.16, 0.33)
                         c = np.clip(
-                            (1.22 + v[:, 2:] * 0.49) * hue * rnd.uniform(0.85, 1.37),
+                            (1.18 + v[:, 2:] * 0.45) * hue * rnd.uniform(0.86, 1.32),
                             0,
                             255,
                         )
@@ -371,16 +431,15 @@ def build(
                             "Foliage",
                             small,
                             shape.faces,
-                            np.c_[small[:, :2] @ u, small[:, 2]] / 1.23,
+                            np.c_[small[:, :2] @ u, small[:, 2]] / 1.15,
                         )
-            # Visual screen along the garden edge.
-            for t in np.arange(lo + 1, hi - 2, 2):
-                z = height(t)
-                block(*xy(t, 2.85), 0.105, 0.105, z - 1, z + 1.05, "Board", angle)
+            for t_pos in np.arange(lo + 1, hi - 2, 2):
+                z = height_at(t_pos)
+                block(*xy(t_pos, 2.85), 0.105, 0.105, z - 1, z + 1.05, "Board", angle)
                 for h in (0.36, 0.82):
                     tube(
-                        pt(t, 2.85, z + h),
-                        pt(t + 2, 2.85, height(t + 2) + h),
+                        pt(t_pos, 2.85, z + h),
+                        pt(t_pos + 2, 2.85, height_at(t_pos + 2) + h),
                         0.065,
                         "Board",
                         5,

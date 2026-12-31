@@ -1,6 +1,28 @@
-"""Leeds realistic 3D. Run python build_leeds_3d.py, optionally --refresh."""
+"""Leeds Ultra-HD Realistic 3D builder.
 
-import sys, subprocess, importlib.util, os
+Combines:
+  - UK Environment Agency 1m National LiDAR DTM & First-Return DSM (real measured terrain & building heights)
+  - Esri World Imagery z18 (~0.35 m/px) true aerial orthophoto for crisp ground & realistic roof projection
+  - OpenStreetMap 2D footprints, landmarks, railways, waterways, and surveyed Ninety-Nine Steps
+  - 2K/1K PBR material maps (Albedo + Tangent-Space Normal + glTF ORM Metallic/Roughness/AO)
+  - Sculpted Leeds iconic landmarks (Parkinson, Town Hall, Civic Hall, Corn Exchange, Trinity, Station, Arena, Broadcasting Tower, Bridgewater Place)
+
+Run:
+  python build_leeds_3d.py [--hd | --mobile | --refresh]
+"""
+
+import csv
+import gzip
+import importlib.util
+import json
+import math
+import os
+import random
+import re
+import subprocess
+import sys
+import time
+from collections import Counter, defaultdict
 from pathlib import Path
 
 os.chdir(Path(__file__).resolve().parent)
@@ -20,23 +42,26 @@ if any(
     subprocess.check_call(
         [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"]
     )
-import json, gzip, time, re, math, random, csv
-from collections import defaultdict, Counter
-from PIL import Image, ImageDraw, ImageFilter
-from scipy.ndimage import maximum_filter, gaussian_filter, map_coordinates
-from tiles import surroundings, X, Y, sx, sy, left, bottom, dem, satellite
+
+import geopandas as gp
+import numpy as np
+import requests
+import shapely as s
+import trimesh as tm
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+from scipy.ndimage import gaussian_filter, map_coordinates, maximum_filter
+from shapely.affinity import affine_transform, rotate, translate
+from shapely.geometry import LineString, Point, Polygon, box
+from shapely.ops import polygonize, split, unary_union
+
+import lidar
 import materials
 import steps
+from tiles import X, Y, bottom, dem, left, satellite, satellite_native, surroundings, sx, sy
 
 rand = random.Random(815)
-import requests, numpy as np, geopandas as gp, shapely as s, trimesh as tm
-
 rng = np.random.default_rng(815)
-from shapely.ops import polygonize, unary_union
-from shapely.affinity import rotate, translate
-from shapely.geometry import Point, Polygon, LineString, box
 
-os.chdir(Path(__file__).resolve().parent)
 mobile = "--mobile" in sys.argv
 north_shift = 278.054
 cache = Path("leeds.osm.json.gz")
@@ -65,7 +90,7 @@ def fetch():
                 r = requests.get(
                     "https://" + host + "/api/interpreter",
                     params={"data": query},
-                    headers={"User-Agent": "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"},
+                    headers={"User-Agent": "Mozilla/5.0 Leeds3D-Builder"},
                     timeout=(15, 180),
                 )
                 r.raise_for_status()
@@ -90,7 +115,7 @@ def fetch():
         print("Refresh failed, using cached extract")
     if not snapshot:
         raise RuntimeError(
-            "No valid OSM snapshot. Restore leeds.osm.json.gz from the project ZIP or connect to Overpass."
+            "No valid OSM snapshot. Restore leeds.osm.json.gz or connect to Overpass."
         )
     return snapshot
 
@@ -174,13 +199,12 @@ for e in sorted(data["elements"], key=lambda x: x["type"]):
             continue
     if not g.is_empty:
         rows.append((k, t, e["type"][0] + str(e["id"]), g))
+
 frame = box(-X, -Y, X, Y)
 features = []
 for (k, t, oid, _), g in zip(
     rows, gp.GeoSeries([r[-1] for r in rows], crs=4326).to_crs(3857)
 ):
-    from shapely.affinity import affine_transform
-
     g = affine_transform(g, [sx, 0, 0, sy, -left * sx - X, -bottom * sy - Y])
     g = s.make_valid(g).intersection(frame)
     if not g.is_empty:
@@ -205,13 +229,44 @@ def number(value):
     return x * 0.3048 if re.search("ft|feet|'", str(value)) else x
 
 
-def height(t, g):
-    h = number(t.get("height") or t.get("building:height"))
-    if 0 < h < 300:
-        return h, "height"
-    n = number(t.get("building:levels"))
-    if 0 < n < 80:
-        return n * 3.5, "levels"
+# Load 1m UK Environment Agency LiDAR (DTM + First-Return DSM) if available
+ld = lidar.load(left, bottom, sx, sy, X, Y)
+has_lidar = ld is not None
+lidar_height_cache_path = Path("cache/lidar_heights.json")
+lidar_height_cache = {}
+if not has_lidar and lidar_height_cache_path.exists():
+    try:
+        lidar_height_cache = json.loads(lidar_height_cache_path.read_text(encoding="utf8"))
+    except Exception:
+        lidar_height_cache = {}
+
+
+def height(t, g, oid=None):
+    """Determine accurate building height: combines 1m UK EA LiDAR DSM with OSM metadata."""
+    osm_h = number(t.get("height") or t.get("building:height"))
+    osm_lv = number(t.get("building:levels"))
+    lv_h = osm_lv * 3.5 if 0 < osm_lv < 80 else 0.0
+
+    # Sample real 1m LiDAR nDSM when available
+    st = ld.building_stats(g) if has_lidar else None
+    if st is None and oid and oid in lidar_height_cache:
+        st = lidar_height_cache[oid]
+
+    if st is not None:
+        # Use explicit OSM surveyed height if building is a newer high-rise taller than 2022 LiDAR
+        if 0 < osm_h < 300 and osm_h > st["peak_h"] + 5.0:
+            return osm_h, "height", st
+        # Prefer LiDAR median/75th for body eave height + peak for pitched roofs
+        body_h = round(max(3.2, st["p75"] if st["roof_rise"] < 1.35 else st["eave_h"] + st["roof_rise"]), 1)
+        # Keep explicit OSM height when close to LiDAR peak (e.g. exact surveyed towers)
+        if 0 < osm_h < 300 and abs(osm_h - st["peak_h"]) < 14.0:
+            return osm_h, "height", st
+        return body_h, "lidar", st
+
+    if 0 < osm_h < 300:
+        return osm_h, "height", None
+    if lv_h > 0:
+        return lv_h, "levels", None
     b = t.get("building")
     base = {
         "university": 15,
@@ -225,20 +280,26 @@ def height(t, g):
         "garage": 8,
         "industrial": 9,
     }.get(b, 10)
-    return min(
-        35, max(8, round(base + 4 * math.log10(max(10, g.area) / 160), 1))
-    ), "estimated"
+    return (
+        min(35, max(8, round(base + 4 * math.log10(max(10, g.area) / 160), 1))),
+        "estimated",
+        None,
+    )
 
 
-# A mesh per PBR material. Z up internally. UV V runs south to north.
-elevation = dem()
+# High-resolution 1m LiDAR DTM terrain grid (north-up)
+elevation = dem(extent=1, ny=521, nx=441)
+NY_E, NX_E = elevation.shape
 
 
 def ground(x, y):
     x, y = np.broadcast_arrays(x, y)
     return map_coordinates(
         elevation,
-        [(Y - y.ravel()) * 200 / Y, (X + x.ravel()) * 165 / X],
+        [
+            (Y - y.ravel()) * (NY_E - 1) / (2 * Y),
+            (X + x.ravel()) * (NX_E - 1) / (2 * X),
+        ],
         order=1,
         mode="nearest",
     ).reshape(x.shape)
@@ -338,6 +399,7 @@ for k, t, oid, g in features:
         layers[k].append(g)
     elif k == "trees":
         markers.extend(lines(g))
+
 street = (
     s.union_all(layers["Tarmac"], grid_size=0.02).intersection(frame).simplify(0.12)
 )
@@ -351,168 +413,180 @@ water = s.union_all(layers["water"], grid_size=0.02)
 grass = s.union_all(layers["green"], grid_size=0.02)
 building = s.union_all(layers["building"], grid_size=0.02)
 railways = [g for k, t, oid, g in features if k == "rail"]
-railbed = s.union_all([g.buffer(1.76, quad_segs=2) for g in railways], grid_size=0.05)
+station_parts = [g for k, t, oid, g in features if k in ("station_roof", "platform")]
+railbed = s.union_all(
+    [g.buffer(2.2, quad_segs=2) for g in railways] + [g.buffer(1.8) for g in station_parts],
+    grid_size=0.05,
+)
 obstacles = [
-    railbed.buffer(1),
-    building.buffer(1.2),
-    street.buffer(0.8),
-    paths.buffer(0.15),
-    water,
+    railbed.buffer(2.5),
+    building.buffer(1.4),
+    street.buffer(0.95),
+    paths.buffer(0.25),
+    water.buffer(0.6),
 ]
 for a in obstacles:
     s.prepare(a)
-# Candidate trees from local CHM maxima, OSM tree rows and green spaces.
-candidates = []
-can = Path("cache/canopy.png")
-if not can.exists():
-    try:
-        import canopy
 
-        canopy.download()
-    except Exception as exc:
-        print("CHM unavailable, using OSM", exc)
-if can.exists():
-    ch = np.array(Image.open(can), dtype="float32")
-    smooth = gaussian_filter(ch, 1.4)
-    peak = (maximum_filter(smooth, 9) == smooth) & (smooth > 3.2)
+# Tree detection: combine 1m UK LiDAR canopy (nDSM outside buildings/roads) with CHM & OSM
+candidates = []
+if has_lidar:
+    ndsm_grid = ld.canopy_grid(ny=1392, nx=1186)  # ~2m spacing for crisp peak extraction
+    smooth_c = gaussian_filter(ndsm_grid, 1.1)
+    peak = (maximum_filter(smooth_c, 7) == smooth_c) & (smooth_c > 3.2) & (smooth_c < 26.0)
     py, px = np.where(peak)
     for i, j in zip(py, px):
         candidates.append(
             (
-                float(ch[i, j]),
-                (j + 0.5) * 2 * X / ch.shape[1] - X,
-                Y - (i + 0.5) * 2 * Y / ch.shape[0],
+                float(ndsm_grid[i, j]),
+                (j + 0.5) * 2 * X / ndsm_grid.shape[1] - X,
+                Y - (i + 0.5) * 2 * Y / ndsm_grid.shape[0],
             )
         )
+else:
+    can = Path("cache/canopy.png")
+    if can.exists():
+        ch = np.array(Image.open(can), dtype="float32")
+        smooth = gaussian_filter(ch, 1.4)
+        peak = (maximum_filter(smooth, 9) == smooth) & (smooth > 3.2)
+        py, px = np.where(peak)
+        for i, j in zip(py, px):
+            candidates.append(
+                (
+                    float(ch[i, j]),
+                    (j + 0.5) * 2 * X / ch.shape[1] - X,
+                    Y - (i + 0.5) * 2 * Y / ch.shape[0],
+                )
+            )
+
 candidates.sort(reverse=True)
 for line in markers:
     for u in np.arange(2, line.length, 7):
         p = line.interpolate(u)
-        candidates.append((rand.uniform(5, 10), p.x, p.y))
+        candidates.append((rand.uniform(5.5, 11.5), p.x, p.y))
 for p in polygons(grass):
     l, b, r, t = p.bounds
-    for _ in range(min(2000, int((r - l) * (t - b) / 390))):
+    for _ in range(min(1800, int((r - l) * (t - b) / 420))):
         x, y = rand.uniform(l, r), rand.uniform(b, t)
         if p.contains(Point(x, y)):
-            candidates.append((rand.uniform(4, 11), x, y))
-for line, w, h, t in roads:
-    if h not in ("residential", "secondary", "primary", "tertiary", "unclassified"):
-        continue
-    for sign in [-1, 1]:
-        side = line.offset_curve(sign * (w / 2 + 2.4))
-        for dist in np.arange(9, side.length, rand.uniform(19, 37)):
-            if rand.random() < 0.38:
-                p = side.interpolate(dist)
-                candidates.append((rand.uniform(4, 9), p.x, p.y))
+            candidates.append((rand.uniform(4.5, 12.0), x, y))
+
 grid = defaultdict(list)
 for h, x, y in candidates:
     if (
-        h < 2
+        h < 2.5
         or abs(x) > X - 2
         or abs(y) > Y - 2
         or any(s.contains_xy(a, x, y) for a in obstacles)
     ):
         continue
     cell = (int(x // 10), int(y // 10))
-    r = min(6, h * 0.34) * rand.uniform(0.8, 1.2)
+    rad = min(6.2, h * 0.34) * rand.uniform(0.82, 1.18)
     if any(
-        (x - u) ** 2 + (y - v) ** 2 < (0.74 * (r + rad)) ** 2
+        (x - u) ** 2 + (y - v) ** 2 < (0.76 * (rad + r2)) ** 2
         for i in range(-1, 2)
         for j in range(-1, 2)
-        for u, v, rad in grid[(cell[0] + i, cell[1] + j)]
+        for u, v, r2 in grid[(cell[0] + i, cell[1] + j)]
     ):
         continue
-    grid[cell].append((x, y, r))
-    trees.append((x, y, h, r))
+    grid[cell].append((x, y, rad))
+    trees.append((x, y, h, rad))
 print(len(trees), "trees")
-maps = materials.make()
-sat, credit = satellite()
-W, H = sat.size
+
+# Generate crisp PBR texture sets (1024x1024 HD / 512x512 mobile)
+tex_res = 512 if mobile else 1024
+maps, normals, orms = materials.make(size=tex_res)
+
+# Load true ultra-HD Esri World Imagery z18 aerial orthophoto
+sat_native, credit = satellite_native()
+hi_res_sat = credit.startswith(("Esri", "Custom"))
+# Prepare crisp aerial roof & ground orthophoto
+W, H = sat_native.size
 
 
-def pix(x, y):
-    return ((x + X) * W / (2 * X), (Y - y) * H / (2 * Y))
+def pix(x, y, w=W, h=H):
+    return ((x + X) * w / (2 * X), (Y - y) * h / (2 * Y))
 
 
 def paint(im, g, value, inside=0):
+    w, h = im.size
     d = ImageDraw.Draw(im)
     for p in polygons(g):
-        d.polygon([pix(x, y) for x, y in p.exterior.coords], fill=value)
+        d.polygon([pix(x, y, w, h) for x, y in p.exterior.coords], fill=value)
         for ring in p.interiors:
-            d.polygon([pix(x, y) for x, y in ring.coords], fill=inside)
+            d.polygon([pix(x, y, w, h) for x, y in ring.coords], fill=inside)
 
 
-# Bake local contrast, paving, kerbs, parks, and contact shadows into albedo.
-def albedo():
-    hi_res_sat = credit.startswith("Esri")
-    sat_sharp = (
-        sat.filter(ImageFilter.UnsharpMask(radius=1.3, percent=130, threshold=3))
-        if hi_res_sat
-        else sat
-    )
-    base = np.asarray(sat_sharp, dtype="float32")
-    if credit.startswith(("EOx", "OSM")):
-        base = base * 0.59 + [53, 51, 48]
+def make_aerial_textures():
+    """Preserve genuine sharp z18 aerial orthophoto for BOTH Ground (Earth) and Roofs (AerialRoof).
 
-    def overlay(g, c, opacity):
-        mask = Image.new("L", sat.size)
-        paint(mask, g, round(255 * opacity))
-        v = np.array(mask, dtype="float32")[:, :, None] / 255
-        base[:] *= 1 - v
-        base[:] += v * np.array(c, dtype="float32")
+    Unlike the previous flat OSM paint-over, this keeps Park Square, Millennium Square,
+    lane markings, crosswalks, courtyards, and real Leeds rooftops crisp and faithful to real maps.
+    """
+    ground_res = 3072 if mobile else 6144
+    roof_res = 2048 if mobile else 4096
 
-    overlay(grass, (102, 126, 64), 0.46 if hi_res_sat else 0.68)
-    overlay(water, (38, 76, 84), 0.86 if hi_res_sat else 0.92)
-    overlay(street.buffer(1.9, quad_segs=2), (148, 143, 133), 0.64 if hi_res_sat else 0.72)
-    overlay(street.buffer(0.35, quad_segs=2), (196, 188, 166), 0.86 if hi_res_sat else 0.9)
-    overlay(street, (78, 80, 81), 0.88 if hi_res_sat else 1)
-    overlay(paths, (152, 145, 132), 0.76 if hi_res_sat else 0.84)
-    overlay(railbed, (82, 74, 68), 0.86 if hi_res_sat else 0.94)
-    if mobile:
-        # Pre-baked directional shadows avoid a second render pass on mobile GPUs.
-        shade = Image.new("L", sat.size)
-        for k, t, oid, g in features:
-            if k != "building" or g.area < 3:
-                continue
-            h = height(t, g)[0]
-            shifted = translate(g, xoff=0.6 * h, yoff=0.35 * h)
-            paint(shade, shifted, 87)
-        d = ImageDraw.Draw(shade)
-        for x, y, h, r in trees:
-            d.ellipse(
-                [
-                    pix(x + 0.42 * h - r, y + 0.22 * h + r),
-                    pix(x + 0.42 * h + r, y + 0.22 * h - r),
-                ],
-                fill=76,
-            )
-        base[:] *= (
-            1
-            - np.asarray(shade.filter(ImageFilter.GaussianBlur(1.4)), dtype="float32")[
-                :, :, None
-            ]
-            / 255
-        )
-    shadow = Image.new("L", sat.size)
-    paint(shadow, building, 208)
+    # Crisp lightly sharpened true aerial photo (clean natural daylight balance)
+    sharp = sat_native.filter(ImageFilter.UnsharpMask(radius=1.15, percent=118, threshold=3))
+    sharp = ImageEnhance.Contrast(sharp).enhance(1.06)
+    sharp = ImageEnhance.Color(sharp).enhance(1.05)
+
+    # Pure true-color AerialRoof texture (for projecting real Leeds roofs onto 3D building tops)
+    aerial_roof = sharp.resize((roof_res, roof_res), Image.Resampling.LANCZOS)
+    aerial_roof.format = "JPEG"
+
+    # Ground texture: preserve real sharp aerial photography with ONLY subtle contact AO
+    g_im = sharp.resize((ground_res, ground_res), Image.Resampling.LANCZOS)
+    base = np.asarray(g_im, dtype="float32")
+
+    if not hi_res_sat:
+        base = base * 0.62 + [48, 46, 44]
+
+        def overlay(g_geom, col, opacity):
+            mask = Image.new("L", g_im.size)
+            paint(mask, g_geom, round(255 * opacity))
+            v = np.array(mask, dtype="float32")[:, :, None] / 255.0
+            base[:] = base * (1.0 - v) + v * np.array(col, dtype="float32")
+
+        overlay(grass, (96, 124, 62), 0.65)
+        overlay(water, (36, 74, 86), 0.90)
+        overlay(street, (76, 78, 80), 0.92)
+        overlay(paths, (152, 145, 132), 0.80)
+        overlay(railbed, (82, 74, 68), 0.90)
+    else:
+        # Subtle water tint under the 3D reflective Canal mesh so shoreline edges blend cleanly
+        wmask = Image.new("L", g_im.size)
+        paint(wmask, water, 175)
+        wv = np.array(wmask, dtype="float32")[:, :, None] / 255.0
+        base[:] = base * (1.0 - wv) + wv * np.array([34, 66, 76], dtype="float32")
+
+    # Ambient occlusion contact darkening around building bases & tree canopies
+    shadow = Image.new("L", g_im.size)
+    paint(shadow, building, 185)
     d = ImageDraw.Draw(shadow)
+    gw, gh = g_im.size
     for x, y, h, r in trees:
-        d.ellipse([pix(x - r, y + r), pix(x + r, y - r)], fill=155)
-    for scale, strength in [(4, 0.46), (17, 0.3)]:
-        base[:] *= 1 - np.array(
-            shadow.filter(ImageFilter.GaussianBlur(scale)), dtype="float32"
-        )[:, :, None] * (strength / 255)
-    img = materials.grain(
-        Image.fromarray(base.clip(0, 255).astype("uint8")),
-        3 if hi_res_sat else 9,
-    )
-    img = img.resize((3072, 3072) if mobile else (4096, 4096), 3)
-    img.format = "JPEG"
-    return img
+        d.ellipse([pix(x - r, y + r, gw, gh), pix(x + r, y - r, gw, gh)], fill=120)
+    for scale, strength in [(3, 0.34), (12, 0.22)]:
+        base[:] *= (
+            1.0
+            - np.array(shadow.filter(ImageFilter.GaussianBlur(scale)), dtype="float32")[:, :, None]
+            * (strength / 255.0)
+        )
+
+    earth = Image.fromarray(base.clip(0, 255).astype("uint8"))
+    earth.format = "JPEG"
+    # Save high-res aerial ground & roof for Blender direct loading
+    Path("cache/aerial").mkdir(parents=True, exist_ok=True)
+    if not mobile:
+        earth.save("cache/aerial/earth_hd_ao.jpg", quality=94)
+        sharp.save("cache/aerial/aerial_roof_full.jpg", quality=95)
+    return earth, aerial_roof
 
 
-maps["Earth"] = albedo()
-# 5 metre terrain matching the DEM interpolator.
+maps["Earth"], maps["AerialRoof"] = make_aerial_textures()
+
+# High-precision terrain mesh from 1m UK LiDAR DTM
 terrain = elevation[::4, ::3] if mobile else elevation
 ny, nx = terrain.shape
 xx, yy = np.meshgrid(np.linspace(-X, X, nx), np.linspace(Y, -Y, ny))
@@ -520,95 +594,53 @@ pts = np.c_[xx.ravel(), yy.ravel()]
 idx = np.arange(xx.size).reshape(xx.shape)[:-1, :-1].ravel()
 f = (np.array([[0, nx, nx + 1], [0, nx + 1, 1]]) + idx[:, None, None]).reshape(-1, 3)
 add("Earth", np.c_[pts, terrain.ravel()], f, texcoords(pts))
-# Drape strips over relief. Densify edges before triangulation so seams stay close to grade.
-for name, geom, z in [
-    ("Tarmac", street, 0.15),
-    ("Pavers", paths, 0.115),
-    ("Canal", water, 0.08),
-]:
-    if mobile and name == "Pavers":
-        continue
-    if mobile:
-        geom = geom.simplify(0.47)
-        z = 0.24
-    pts, f = surface(s.segmentize(geom, 16 if mobile else 7))
-    if len(f) == 0:
-        continue
-    v = np.c_[pts, ground(*pts.T) + z]
-    add(name, v, f, pts / 7 if name != "Canal" else None)
-    if mobile:
-        continue
-    edges = np.stack([f, np.roll(f, -1, axis=1)], axis=2).reshape(-1, 2)
-    _, first, count = np.unique(
-        np.sort(edges, axis=1), axis=0, return_index=True, return_counts=True
-    )
-    i, j = edges[first[count == 1]].T
-    quads(
-        "Kerb", np.stack([v[i] - [0, 0, 0.32], v[j] - [0, 0, 0.32], v[j], v[i]], axis=1)
-    )
-# Lane lines, zebra markings and small kerbside vehicles.
-cars = []
-for line, w, h, t in roads:
-    if line.length < 7 or w < 5:
-        continue
-    if w >= 6 and h not in ("residential", "service", "living_street"):
-        dist = np.arange(2, line.length - 2, 9 if mobile else 6)
-        ab = np.array(
-            [
-                s.get_coordinates(s.line_interpolate_point(line, dist + offset))
-                for offset in (0, 2.35)
-            ]
-        )
-        a, b = ab
-        delta = b - a
-        ortho = (
-            delta[:, ::-1]
-            * [-1, 1]
-            / np.maximum(0.1, np.linalg.norm(delta, axis=1)[:, None])
-        )
-        side = ortho * 0.089
-        xy = np.stack((a - side, b - side, b + side, a + side), axis=1).reshape(-1, 2)
-        quads("Paint", np.c_[xy, ground(*xy.T) + (0.335 if mobile else 0.215)])
-    if mobile or h in ("motorway", "trunk") or w < 5.4:
-        continue
-    for u in np.arange(rand.uniform(4, 22), line.length - 4, rand.uniform(10, 24)):
-        if rand.random() < 0.62:
-            p = line.interpolate(u)
-            n = line.interpolate(u + 1)
-            ang = math.atan2(n.y - p.y, n.x - p.x)
-            d = (w * 0.5 - 1.25) * rand.choice([-1, 1])
-            x = p.x - math.sin(ang) * d
-            y = p.y + math.cos(ang) * d
-            if (
-                abs(x) < X - 2
-                and abs(y) < Y - 2
-                and not s.contains_xy(obstacles[1], x, y)
-            ):
-                cars.append((x, y, ang))
 
-# Detail geometry. Mesh templates keep small repetitive elements inexpensive.
+# Reflective 3D water surface for River Aire & Leeds-Liverpool Canal (preserves aerial roads/plazas!)
+water_geom = water.simplify(0.45) if mobile else water
+pts_w, f_w = surface(s.segmentize(water_geom, 14 if mobile else 6))
+if len(f_w):
+    vw = np.c_[pts_w, ground(*pts_w.T) + 0.14]
+    add("Canal", vw, f_w)
+    if not mobile:
+        edges = np.stack([f_w, np.roll(f_w, -1, axis=1)], axis=2).reshape(-1, 2)
+        _, first, count = np.unique(
+            np.sort(edges, axis=1), axis=0, return_index=True, return_counts=True
+        )
+        i_e, j_e = edges[first[count == 1]].T
+        quads(
+            "Kerb",
+            np.stack([vw[i_e] - [0, 0, 1.4], vw[j_e] - [0, 0, 1.4], vw[j_e], vw[i_e]], axis=1),
+        )
+
+# Detail palette for solid PBR materials
 palette = {
-    "Canal": "445e60",
-    "Paint": "d7d1b4",
+    "Canal": "2d535c",
+    "Paint": "dbd5bc",
     "Kerb": "92897a",
-    "Bark": "534134",
-    "Ridge": "504b46",
+    "Bark": "4e3d30",
+    "Ridge": "4a4642",
     "Flashing": "a7a091",
-    "Charcoal": "36383a",
-    "Metal": "969993",
-    "Cooling": "6c6c64",
-    "Patina": "4c766a",
-    "Clock": "252727",
-    "Dial": "e4dcc4",
-    "Gold": "c49950",
+    "Charcoal": "323538",
+    "Metal": "9aa09e",
+    "Cooling": "6c6c66",
+    "Patina": "4d8274",
+    "Clock": "222425",
+    "Dial": "eee6ce",
+    "Gold": "cca04a",
     "Van": "dadad3",
-    "Blue": "314964",
-    "Red": "904236",
-    "Green": "506865",
-    "Silver": "8e9393",
-    "Sky": "465766",
-    "Light": "ebd4ac",
-    "Tile": "835548",
+    "Blue": "2c4764",
+    "Red": "923f34",
+    "Green": "4d6862",
+    "Silver": "949a9c",
+    "Sky": "496882",
+    "Light": "f5dfa8",
+    "Tile": "8a5646",
+    "Bus": "1f786f",
+    "Cream": "ede8dc",
+    "GlassBand": "243946",
+    "TrackSteel": "b6b2b0",
+    "Platform": "b7b0a3",
+    "CanopyEdge": "9eadb3",
 }
 
 
@@ -636,44 +668,7 @@ def block(x, y, w, d, z0, z1, name, angle=0):
         add(name, v, CUBE.faces)
 
 
-for x, y, ang in cars:
-    if any(
-        (x - u) ** 2 + (y - v) ** 2 < 65
-        for u, v in [
-            (-37.5, 468 + north_shift),
-            (134, -436.5 + north_shift),
-            (281, -435.3 + north_shift),
-        ]
-    ):
-        continue
-    z = float(ground(x, y)) + 0.32
-    body = rand.choice(
-        [
-            "Van",
-            "Charcoal",
-            "Red",
-            "Silver",
-            "Silver",
-            "Van",
-            "Green",
-            "Blue",
-            "Charcoal",
-        ]
-    )
-    block(x, y, 4.13, 1.79, z, z + 0.75, body, ang)
-    block(x, y, 2.57, 1.65, z + 0.75, z + 1.29, "Sky", ang)
-    block(x, y, 2.28, 1.66, z + 1.29, z + 1.36, body, ang)
-    for side in [-1, 1]:
-        u, v = np.array([x, y]) + [0, 0.888 * side] @ axis(ang)
-        block(u, v, 0.14, 0.08, z + 0.72, z + 1.3, body, ang)
-        for dx in [-1.24, 1.24]:
-            u, v = np.array([x, y]) + [dx, 0.795 * side] @ axis(ang)
-            block(u, v, 0.64, 0.26, z - 0.17, z + 0.4, "Clock", ang)
-        u, v = np.array([x, y]) + [2.07, 0.58 * side] @ axis(ang)
-        block(u, v, 0.07, 0.44, z + 0.37, z + 0.59, "Light", ang)
-
-
-def roundpart(x, y, z, r1, r2, h, name, n=16):
+def roundpart(x, y, z, r1, r2, h, name, n=20):
     a = np.arange(n) * 2 * math.pi / n
     xy = np.c_[np.cos(a), np.sin(a)]
     i = np.arange(n)
@@ -684,86 +679,75 @@ def roundpart(x, y, z, r1, r2, h, name, n=16):
     f = np.vstack(
         [np.c_[i, j, j + n], np.c_[i, j + n, i + n], np.c_[i + n, j + n, i * 0 + 2 * n]]
     )
-    add(name, v, f)
+    uv = None
+    if name in ("Ashlar", "Stonework"):
+        # Cylindrical wrap UV in metres / 14 matching block() ashlar scale
+        circum = max(1.0, 2.0 * math.pi * max(r1, r2))
+        u_ring = (a / (2.0 * math.pi)) * (circum / 14.0)
+        uv = np.vstack(
+            [np.c_[u_ring, np.zeros(n)], np.c_[u_ring, np.full(n, h / 14.0)], [[0.5, h / 14.0]]]
+        )
+    add(name, v, f, uv)
 
 
-# Lighting columns, curb paint and intermittent lane crossings.
+def oval_dome(x, y, z, rx, ry, h, angle, mat_shell, mat_rib, segs=32, rings=10):
+    """Sculpted ellipsoidal Victorian dome with radial ribs (e.g. Leeds Corn Exchange)."""
+    rot = axis(angle)
+    phis = np.linspace(0, math.pi / 2 * 0.94, rings)
+    thetas = np.linspace(0, 2 * math.pi, segs, endpoint=False)
+    verts = []
+    for phi in phis:
+        cp, sp = math.cos(phi), math.sin(phi)
+        ring_xy = np.c_[rx * cp * np.cos(thetas), ry * cp * np.sin(thetas)] @ rot + [x, y]
+        ring_z = np.full(segs, z + h * sp)
+        verts.append(np.c_[ring_xy, ring_z])
+    verts.append(np.array([[x, y, z + h]]))
+    v = np.vstack(verts)
+    faces = []
+    for r in range(rings - 1):
+        for s_i in range(segs):
+            s_j = (s_i + 1) % segs
+            a0 = r * segs + s_i
+            a1 = r * segs + s_j
+            b0 = (r + 1) * segs + s_i
+            b1 = (r + 1) * segs + s_j
+            faces.append([a0, a1, b1])
+            faces.append([a0, b1, b0])
+    apex = rings * segs
+    base_top = (rings - 1) * segs
+    for s_i in range(segs):
+        s_j = (s_i + 1) % segs
+        faces.append([base_top + s_i, base_top + s_j, apex])
+    add(mat_shell, v, np.array(faces, dtype=int))
+    # Central glazed lantern oculus at top
+    roundpart(x, y, z + h - 0.8, min(rx, ry) * 0.24, min(rx, ry) * 0.20, 1.5, "Sky", 24)
+    roundpart(x, y, z + h + 0.7, min(rx, ry) * 0.21, 0.3, 0.8, mat_rib, 24)
+
+
+# Street lighting columns on major arterial roads (HD)
 for line, w, h, t in [] if mobile else roads:
     if (
-        h
-        not in (
-            "primary",
-            "secondary",
-            "tertiary",
-            "trunk",
-            "unclassified",
-            "residential",
-        )
-        or line.length < 12
+        h not in ("primary", "secondary", "tertiary", "trunk", "unclassified")
+        or line.length < 18
     ):
         continue
-    for j, dist in enumerate(np.arange(8, line.length - 3, 29)):
+    for j, dist in enumerate(np.arange(10, line.length - 4, 34)):
         p = line.interpolate(dist)
-        n = line.interpolate(dist + 1)
-        tangent = math.atan2(n.y - p.y, n.x - p.x)
+        n_pt = line.interpolate(dist + 1)
+        tangent = math.atan2(n_pt.y - p.y, n_pt.x - p.x)
         direction = 1 if j % 2 else -1
         ax = axis(tangent)
         inside = -ax[1] * direction
-        x, y = np.array([p.x, p.y]) - inside * (w * 0.5 + 0.83)
+        x, y = np.array([p.x, p.y]) - inside * (w * 0.5 + 0.85)
         if abs(x) > X or abs(y) > Y or s.contains_xy(obstacles[1], x, y):
             continue
         z = float(ground(x, y))
-        H0 = 6.1 if h == "residential" else 8.3
-        if not mobile:
-            roundpart(x, y, z - 0.2, 0.14, 0.08, H0, "Charcoal", 6)
-        u, v = np.array([x, y]) + inside * 0.72
-        block(u, v, 0.12, 1.62, z + H0 - 0.24, z + H0 - 0.12, "Charcoal", tangent)
-        u, v = np.array([x, y]) + inside * 1.5
-        block(u, v, 0.44, 0.89, z + H0 - 0.29, z + H0 - 0.09, "Silver", tangent)
-    if (
-        t.get("name")
-        in (
-            "Woodhouse Lane",
-            "The Headrow",
-            "Albion Street",
-            "Cookridge Street",
-            "Calverley Street",
-        )
-        and line.length > 38
-    ):
-        for sign in [-1, 1]:
-            strip = line.offset_curve(sign * (w * 0.5 - 0.3))
-            for curve in lines(s.segmentize(strip, 3)):
-                xy = np.array(curve.coords)
-                dxy = np.diff(xy, axis=0)
-                perp = (
-                    dxy[:, ::-1]
-                    * [-1, 1]
-                    * 0.057
-                    / np.maximum(0.01, np.linalg.norm(dxy, axis=1)[:, None])
-                )
-                px = np.stack(
-                    [xy[:-1] - perp, xy[1:] - perp, xy[1:] + perp, xy[:-1] + perp],
-                    axis=1,
-                ).reshape(-1, 2)
-                quads("Gold", np.c_[px, ground(*px.T) + 0.214])
-        p = line.interpolate(6)
-        n = line.interpolate(7)
-        ax = axis(math.atan2(n.y - p.y, n.x - p.x))
-        for off in np.arange(-w * 0.5 + 0.9, w * 0.5 - 0.5, 0.96):
-            xy = (
-                np.array([p.x, p.y])
-                + (
-                    np.array(
-                        [[-1.45, -0.22], [1.45, -0.22], [1.45, 0.22], [-1.45, 0.22]]
-                    )
-                    + [0, off]
-                )
-                @ ax
-            )
-            quads("Paint", np.c_[xy, ground(*xy.T) + 0.225])
-# Static street props, positioned along mapped road tangents.
-palette.update(Bus="237970", Cream="ece8dc", GlassBand="263842")
+        H0 = 8.2
+        roundpart(x, y, z - 0.2, 0.13, 0.08, H0, "Charcoal", 6)
+        u, v_p = np.array([x, y]) + inside * 0.72
+        block(u, v_p, 0.12, 1.56, z + H0 - 0.24, z + H0 - 0.12, "Charcoal", tangent)
+        u, v_p = np.array([x, y]) + inside * 1.48
+        block(u, v_p, 0.44, 0.86, z + H0 - 0.29, z + H0 - 0.09, "Silver", tangent)
 
 
 def bus(x, y, ang):
@@ -805,56 +789,53 @@ def bus(x, y, ang):
 bus(-37.5, 468 + north_shift, 1.81)
 bus(134, -436.5 + north_shift, 3.13)
 bus(281, -435.3 + north_shift, -0.025)
-# Tree crowns from noisy overlapping ellipsoids with baked vertex colour.
-ico = tm.creation.icosphere(subdivisions=0)
+
+# Tree crowns: smoother organic multi-lobed canopies (HD uses subdivisions=1 on key/tall trees)
+ico_lo = tm.creation.icosphere(subdivisions=0)
+ico_hi = tm.creation.icosphere(subdivisions=1)
 leafcolors = []
-field = np.zeros((512, 512))
-for sz, amp in [(20, 16), (50, 22), (120, 28), (240, 24)]:
-    field += np.asarray(
-        Image.fromarray(rng.normal(0, amp, (sz, sz)).astype("float32")).resize(
-            (512, 512), 3
-        )
-    )
-maps["Foliage"] = Image.fromarray((field + 193).clip(70, 255).astype("uint8")).convert(
-    "RGB"
-)
-maps["Foliage"].save("textures/Foliage.png")
-for x, y, h, r in trees:
+trees_export = []
+for idx_t, (x, y, h, r) in enumerate(trees):
     z = float(ground(x, y))
-    close_up = (x + 789) ** 2 + (y - 121) ** 2 < 52**2
+    species = idx_t % 4
+    trees_export.append([round(x, 2), round(y, 2), round(z, 2), round(h, 2), round(r, 2), species])
+    close_up = (x + 789) ** 2 + (y - 121) ** 2 < 65**2
     low_tree = mobile and not close_up
     if not low_tree:
         roundpart(
             x,
             y,
             z - 0.42,
-            0.13 + h * 0.011,
-            0.11,
-            h * 0.74,
+            0.14 + h * 0.011,
+            0.09,
+            h * 0.72,
             "Bark",
             6 if close_up else 5,
         )
     hue = rand.choice(
         [
-            [64, 94, 43],
-            [86, 104, 46],
-            [45, 77, 43],
-            [57, 87, 38],
-            [97, 117, 57],
-            [77, 97, 50],
-            [55, 78, 48],
+            [56, 86, 38],
+            [74, 96, 42],
+            [42, 72, 38],
+            [52, 82, 36],
+            [86, 106, 48],
+            [66, 88, 44],
+            [48, 74, 42],
         ]
     )
-    for j in range(6 if close_up else (1 if mobile else (4 if h > 8 else 2))):
+    use_hi = (not mobile) and (close_up or h > 7.5)
+    ico = ico_hi if use_hi else ico_lo
+    nv = len(ico.vertices)
+    n_lobes = 5 if close_up else (1 if mobile else (3 if h > 8 else 2))
+    for j in range(n_lobes):
         a = j * 2.094 + x
-        scale = 1 if not j else 0.66
-        ofs = 0 if not j else r * 0.62
-        v = ico.vertices * rng.uniform(0.84, 1.19, (12, 1))
+        scale = 1.0 if not j else 0.68
+        ofs = 0.0 if not j else r * 0.56
+        v = ico.vertices * rng.uniform(0.86, 1.16, (nv, 1))
         p = v * [
             r * scale,
             r * scale,
-            h
-            * (0.55 if low_tree else (0.32 if close_up else (0.37 if not j else 0.26))),
+            h * (0.55 if low_tree else (0.31 if close_up else (0.35 if not j else 0.25))),
         ]
         p += [
             x + ofs * math.cos(a),
@@ -865,18 +846,21 @@ for x, y, h, r in trees:
                 0.45
                 if low_tree
                 else (
-                    0.74 + 0.09 * math.cos(j * 1.4)
+                    0.74 + 0.08 * math.cos(j * 1.4)
                     if close_up
-                    else (0.64 if not j else rand.uniform(0.46, 0.73))
+                    else (0.64 if not j else rand.uniform(0.48, 0.73))
                 )
             ),
         ]
-        light = (0.98 + v[:, 2] * 0.48 + rng.uniform(-0.12, 0.14, 12))[:, None]
-        leafcolors.append(np.clip(light * hue * 1.24, 0, 255).astype("uint8"))
-        tuv = (p[:, :2] + p[:, 2:] * [0.57, -0.83]) / 8
+        light = (0.94 + v[:, 2] * 0.44 + rng.uniform(-0.10, 0.12, nv))[:, None]
+        leafcolors.append(np.clip(light * hue * 1.20, 0, 255).astype("uint8"))
+        tuv = (p[:, :2] + p[:, 2:] * [0.57, -0.83]) / 5.5
         if close_up:
-            tuv = np.c_[p[:, 0] * 0.55 - p[:, 1] * 0.84, p[:, 2]] / 2
+            tuv = np.c_[p[:, 0] * 0.55 - p[:, 1] * 0.84, p[:, 2]] / 1.8
         add("Foliage", p, ico.faces, tuv)
+
+if not mobile:
+    Path("cache/trees.json").write_text(json.dumps(trees_export), encoding="utf8")
 
 
 def oriented(p):
@@ -886,8 +870,19 @@ def oriented(p):
     return math.atan2(u[1], u[0])
 
 
-def structure(p, style, z, h, roof, pitched=False, detail=True, min_h=0.0, roof_h=0.0):
-    # Split the roof along its principal ridge, including wall end triangles.
+def structure(
+    p,
+    style,
+    z,
+    h,
+    roof,
+    pitched=False,
+    detail=True,
+    min_h=0.0,
+    roof_h=0.0,
+    use_aerial_roof=False,
+):
+    """Extrude building footprint with pitched/flat roof, parapets, and optional true aerial roof UV."""
     p = s.orient_polygons(p)
     a = oriented(p)
     rot = axis(a)
@@ -897,7 +892,11 @@ def structure(p, style, z, h, roof, pitched=False, detail=True, min_h=0.0, roof_
     mid = (uv[:, 1].min() + uv[:, 1].max()) / 2
     radius = np.ptp(uv[:, 1]) / 2
     eff_h = max(1.5, h - min_h)
-    rise = min(roof_h if roof_h > 0.3 else eff_h * 0.32, 4.5, radius * 0.72) if pitched else 0
+    rise = (
+        min(roof_h if roof_h > 0.3 else eff_h * 0.28, 4.6, radius * 0.68)
+        if pitched
+        else 0.0
+    )
     top = z + h
 
     def lid(xy):
@@ -907,36 +906,46 @@ def structure(p, style, z, h, roof, pitched=False, detail=True, min_h=0.0, roof_
 
     parts = [p]
     if rise:
-        from shapely.ops import split
-
         span = np.array([[-400, mid], [400, mid]]) @ rot + centre
         parts = list(polygons(split(p, LineString(span))))
     for section in parts:
         xy, f = surface(section)
         if len(f):
-            coords = (xy - centre) @ rot.T
-            add(roof, np.c_[xy, lid(xy)], f, coords / (10 if pitched else 21))
+            if use_aerial_roof and hi_res_sat:
+                add("AerialRoof", np.c_[xy, lid(xy)], f, texcoords(xy))
+            else:
+                coords_r = (xy - centre) @ rot.T
+                add(roof, np.c_[xy, lid(xy)], f, coords_r / (10 if pitched else 21))
+
     xy, f = surface(p)
     if not len(f):
         return
-    plinth = (z + min_h) if min_h > 0.2 else min(float(ground(*ext.T).min()) - 0.36, z - 0.35)
+    plinth = (
+        (z + min_h)
+        if min_h > 0.2
+        else min(float(ground(*ext.T).min()) - 0.55, z - 0.45)
+    )
     if not mobile:
         add("Ridge", np.c_[xy, np.full(len(xy), plinth)], f[:, ::-1])
+
     floors = max(1, round((eff_h - rise) / 3.45))
     if style in ("Terrace", "Row"):
         floors = max(2, 2 * round((eff_h - rise) / 6.8))
+
     for ring in [p.exterior, *p.interiors]:
-        coords = np.array(ring.coords)
+        coords_r = np.array(ring.coords)
         if rise:
-            d = ((coords - centre) @ rot.T)[:, 1] - mid
+            d = ((coords_r - centre) @ rot.T)[:, 1] - mid
             cut = d[1:] * d[:-1] < 0
             section = []
-            for j, pt in enumerate(coords[:-1]):
-                section.append(pt)
+            for j, pt_v in enumerate(coords_r[:-1]):
+                section.append(pt_v)
                 if cut[j]:
-                    section.append(pt + (coords[j + 1] - pt) * d[j] / (d[j] - d[j + 1]))
-            coords = np.vstack([section, coords[0]])
-        start, end = coords[:-1], coords[1:]
+                    section.append(
+                        pt_v + (coords_r[j + 1] - pt_v) * d[j] / (d[j] - d[j + 1])
+                    )
+            coords_r = np.vstack([section, coords_r[0]])
+        start, end = coords_r[:-1], coords_r[1:]
         length = np.linalg.norm(end - start, axis=1)
         base = np.full(len(length), plinth)
         low = np.c_[start, base]
@@ -957,22 +966,22 @@ def structure(p, style, z, h, roof, pitched=False, detail=True, min_h=0.0, roof_
             outward = (
                 (end - start)[:, ::-1] * [1, -1] / np.maximum(length[:, None], 0.001)
             )
-            lip = np.c_[outward * 0.13, np.zeros(len(length))]
+            lip = np.c_[outward * 0.14, np.zeros(len(length))]
             a1, b1 = edge0 + lip, edge1 + lip
             quads(
-                "Ridge", np.stack([a1 - [0, 0, 0.3], b1 - [0, 0, 0.3], b1, a1], axis=1)
+                "Ridge", np.stack([a1 - [0, 0, 0.32], b1 - [0, 0, 0.32], b1, a1], axis=1)
             )
             quads("Flashing", np.stack([a1, b1, edge1, edge0], axis=1))
             if not rise:
-                inner = np.c_[outward * 0.32, np.zeros(len(length))]
+                inner = np.c_[outward * 0.34, np.zeros(len(length))]
                 quads(
                     "Flashing",
                     np.stack(
                         [
                             edge0,
                             edge1,
-                            edge1 - inner + [0, 0, 0.16],
-                            edge0 - inner + [0, 0, 0.16],
+                            edge1 - inner + [0, 0, 0.24],
+                            edge0 - inner + [0, 0, 0.24],
                         ],
                         axis=1,
                     ),
@@ -984,49 +993,29 @@ def structure(p, style, z, h, roof, pitched=False, detail=True, min_h=0.0, roof_
             if section.length < 1:
                 continue
             v = section.centroid
-            block(v.x, v.y, section.length, 0.26, top - 0.06, top + 0.14, "Ridge", a)
+            block(v.x, v.y, section.length, 0.28, top - 0.06, top + 0.16, "Ridge", a)
             if section.length > 4:
                 point = section.interpolate(min(section.length * 0.25, 1.5))
                 block(point.x, point.y, 0.85, 0.69, top - 0.55, top + 1.15, "Tile", a)
                 block(
-                    point.x, point.y, 0.97, 0.78, top + 1.15, top + 1.3, "Flashing", a
+                    point.x, point.y, 0.97, 0.78, top + 1.15, top + 1.32, "Flashing", a
                 )
         return
-    if p.area < 130:
+    if p.area < 160 or use_aerial_roof:
         return
-    # Long flat roofs: oriented skylight strips, panel banks and screening.
+    # Mechanical rooftop equipment on tall flat commercial/glass towers
     safe = p.buffer(-2.8)
     if safe.is_empty:
         return
-    if p.area > 720:
-        rp = safe.representative_point()
-        centre = np.array([rp.x, rp.y])
-        oriented_room = rotate(
-            box(rp.x - 7, rp.y - 3.5, rp.x + 7, rp.y + 3.5), a, use_radians=True
-        )
-        if p.contains(oriented_room):
-            if style in ("Curtain", "Steel", "Campus", "Mill"):
-                block(*centre, 13.5, 6.8, top, top + 0.39, "Charcoal", a)
-                for u in (-5.5, -3.3, -1.1, 1.1, 3.3, 5.5):
-                    for v in (-2.18, 0, 2.18):
-                        pt = centre + [u, v] @ rot
-                        block(*pt, 2.12, 2.04, top + 0.4, top + 0.57, "Blue", a)
-            else:
-                block(*centre, 13.8, 5, top, top + 1.4, "Flashing", a)
-                block(*centre, 14, 5.2, top + 1.4, top + 1.63, "Charcoal", a)
-                for u in range(-6, 7, 2):
-                    pt = centre + [u, 0] @ rot
-                    block(*pt, 1.88, 4.7, top + 1.63, top + 1.74, "Sky", a)
     l, b, r, t = safe.bounds
-    for _ in range(min(8, 1 + int(p.area / 400))):
+    for _ in range(min(6, 1 + int(p.area / 450))):
         x, y = rand.uniform(l, r), rand.uniform(b, t)
         if not safe.contains(Point(x, y)):
             continue
-        size = rand.uniform(1.7, 4.2)
-        block(x, y, size, 1.84, top, top + 1, "Cooling", a)
-        block(x, y, size + 0.18, 2, top + 1, top + 1.15, "Metal", a)
-        roundpart(x, y, top + 1.15, 0.66, 0.66, 0.12, "Charcoal", 10)
-        roundpart(x, y, top + 1.27, 0.18, 0.18, 0.08, "Silver", 8)
+        size = rand.uniform(1.8, 4.2)
+        block(x, y, size, 1.9, top, top + 1.1, "Cooling", a)
+        block(x, y, size + 0.18, 2.08, top + 1.1, top + 1.26, "Metal", a)
+        roundpart(x, y, top + 1.26, 0.66, 0.66, 0.14, "Charcoal", 10)
 
 
 def clock(x, y, z, r, offset):
@@ -1067,54 +1056,62 @@ def clock(x, y, z, r, offset):
         )
 
 
-def landmark(title, x, y, z, h):
+def landmark(title, x, y, z, h, g=None):
     if title == "Parkinson Building":
         x += 5
         y += 1
+        # Stepped Art Deco Portland stone clock tower (57m)
         for w, lo, hi, m in [
-            (19, h, 25, "Dial"),
-            (13, 25, 43, "Dial"),
-            (14, 43, 44, "Flashing"),
-            (12, 44, 52, "Dial"),
-            (13, 52, 53, "Flashing"),
-            (10, 53, 56, "Dial"),
-            (11, 56, 57, "Flashing"),
+            (19.2, h, 25.5, "Ashlar"),
+            (13.2, 25.5, 43.2, "Ashlar"),
+            (14.2, 43.2, 44.2, "Flashing"),
+            (12.0, 44.2, 52.2, "Ashlar"),
+            (13.0, 52.2, 53.2, "Flashing"),
+            (10.0, 53.2, 56.2, "Ashlar"),
+            (11.0, 56.2, 57.3, "Flashing"),
+            (7.2, 57.3, 58.6, "Ashlar"),
         ]:
             if hi > lo:
-                block(x, y, w, w, z + lo, z + hi, "Ashlar" if m == "Dial" else m)
+                block(x, y, w, w, z + lo, z + hi, m)
+        # Corner Art Deco fluted pilasters
         for sign in [-1, 1]:
-            for dx in [-5.6, 5.6]:
-                block(x + dx, y + sign * 6.54, 0.72, 0.29, z + 25, z + 43, "Ashlar")
-                block(x + sign * 6.54, y + dx, 0.29, 0.72, z + 25, z + 43, "Ashlar")
+            for dx in [-5.7, 5.7]:
+                block(x + dx, y + sign * 6.62, 0.78, 0.34, z + 25.5, z + 43.2, "Ashlar")
+                block(x + sign * 6.62, y + dx, 0.34, 0.78, z + 25.5, z + 43.2, "Ashlar")
+        # Moulded cornice ledges
         for level, width in [
-            (24.4, 19.6),
-            (26, 13.6),
-            (42.3, 13.6),
-            (51.5, 12.6),
-            (55.8, 10.7),
+            (24.8, 19.9),
+            (26.2, 13.9),
+            (42.5, 13.9),
+            (51.6, 12.8),
+            (55.9, 10.9),
         ]:
-            block(x, y, width, width, z + level, z + level + 0.27, "Ashlar")
+            block(x, y, width, width, z + level, z + level + 0.34, "Ashlar")
+        # Tall vertical Art Deco slit windows
         for sign in [-1, 1]:
             for v in [-4, -2, 0, 2, 4]:
-                block(x + v, y + 6.52 * sign, 0.59, 0.14, z + 29, z + 41, "Sky")
-                block(x + 6.52 * sign, y + v, 0.14, 0.59, z + 29, z + 41, "Sky")
-        clock(x, y, z + 48, 2.53, 6.05)
-        # Portico, vertical fins and steps face Woodhouse Lane.
-        block(x + 11.1, y, 4.7, 21, z - 0.4, z + 13, "Ashlar")
-        block(x + 13.5, y, 0.22, 17, z + 0.4, z + 11, "Sky")
-        for dy in range(-9, 10, 3):
-            block(x + 13.9, y + dy, 0.92, 0.92, z, z + 12, "Ashlar")
-        for i in range(9):
+                block(x + v, y + 6.60 * sign, 0.62, 0.16, z + 28.5, z + 41.2, "Sky")
+                block(x + 6.60 * sign, y + v, 0.16, 0.62, z + 28.5, z + 41.2, "Sky")
+        clock(x, y, z + 48.2, 2.55, 6.08)
+        # Grand Ionic colonnade portico & steps facing Woodhouse Lane
+        block(x + 11.1, y, 4.9, 22.0, z - 0.4, z + 13.6, "Ashlar")
+        block(x + 13.4, y, 0.24, 18.0, z + 0.4, z + 11.4, "Sky")
+        block(x + 13.9, y, 2.2, 22.8, z + 12.1, z + 13.9, "Ashlar")
+        for dy in np.linspace(-9.6, 9.6, 8):
+            roundpart(x + 14.0, y + dy, z + 0.6, 0.56, 0.48, 11.6, "Flashing", 14)
+            block(x + 14.0, y + dy, 1.32, 1.32, z, z + 0.65, "Ashlar")
+        for i in range(11):
             block(
-                x + 14.5 + i * 0.45,
+                x + 14.7 + i * 0.42,
                 y,
-                0.49,
-                21,
+                0.46,
+                22.2,
                 z - 1.3,
-                z + 1.35 - i * 0.16,
+                z + 1.45 - i * 0.15,
                 "Flashing",
             )
-    if title == "Leeds Town Hall":
+
+    elif title == "Leeds Town Hall":
         for k, t, oid, q in features:
             if k != "part" or not (
                 104 < q.centroid.x < 135 and -396 < q.centroid.y - north_shift < -321
@@ -1124,73 +1121,116 @@ def landmark(title, x, y, z, h):
             h1 = number(t.get("height"))
             if h1 > 42:
                 for w, lo, hi, m in [
-                    (13, 20, 38, "Flashing"),
-                    (14, 38, 39, "Metal"),
-                    (12, 39, 50, "Flashing"),
-                    (13, 50, 51, "Metal"),
+                    (13.2, 20, 38, "Stonework"),
+                    (14.4, 38, 39.2, "Flashing"),
+                    (12.2, 39.2, 50.2, "Stonework"),
+                    (13.4, 50.2, 51.4, "Flashing"),
                 ]:
-                    block(
-                        tx,
-                        ty,
-                        w,
-                        w,
-                        z + lo,
-                        z + hi,
-                        "Stonework" if m == "Flashing" else m,
+                    block(tx, ty, w, w, z + lo, z + hi, m)
+                # Colonnaded belfry drum columns around clock tower
+                for ang in np.linspace(0, 2 * math.pi, 12, endpoint=False):
+                    roundpart(
+                        tx + 5.8 * math.cos(ang),
+                        ty + 5.8 * math.sin(ang),
+                        z + 51.4,
+                        0.42,
+                        0.38,
+                        6.8,
+                        "Flashing",
+                        10,
                     )
-                clock(tx, ty, z + 44.5, 3.4, 6.08)
+                clock(tx, ty, z + 44.6, 3.4, 6.18)
                 for lo, r1, r2, hi in [
-                    (51, 9, 6.5, 55),
-                    (55, 6.5, 5.9, 59),
-                    (59, 5.9, 7, 61),
-                    (61, 7, 4, 63),
-                    (63, 4, 2, 65),
-                    (65, 2, 0.14, 68.6),
+                    (51.4, 9.0, 6.6, 55.2),
+                    (55.2, 6.6, 5.9, 59.0),
+                    (59.0, 5.9, 7.1, 61.2),
+                    (61.2, 7.1, 4.2, 63.6),
+                    (63.6, 4.2, 1.8, 66.2),
+                    (66.2, 1.8, 0.18, 69.2),
                 ]:
-                    roundpart(tx, ty, z + lo, r1, r2, hi - lo, "Patina", 12)
+                    roundpart(tx, ty, z + lo, r1, r2, hi - lo, "Patina", 24)
+                roundpart(tx, ty, z + 69.2, 0.35, 0.12, 1.8, "Gold", 12)
             elif h1 > 20:
-                roundpart(
-                    tx,
-                    ty,
-                    z + 20,
-                    min(10, math.sqrt(q.area) / 2),
-                    min(10, math.sqrt(q.area) / 2),
-                    h1 - 20,
-                    "Patina",
-                )
-        for dx in np.linspace(-25, 25, 13):
-            roundpart(x + dx, -398 + north_shift, z, 1, 1, 16, "Flashing")
-    if title == "Leeds Civic Hall":
+                rad = min(10.0, math.sqrt(q.area) / 2)
+                roundpart(tx, ty, z + 19.5, rad, rad * 0.88, h1 - 19.5, "Patina", 20)
+        # Grand Corinthian South Portico facing The Headrow
+        for dx in np.linspace(-25, 25, 11):
+            roundpart(x + dx, -398 + north_shift, z, 0.82, 0.72, 16.5, "Flashing", 14)
+        block(x, -398 + north_shift, 53.0, 3.2, z + 16.5, z + 18.8, "Stonework")
+
+    elif title == "Leeds Civic Hall":
+        # Central portico columns facing Millennium Square
+        for dx in np.linspace(-10, 10, 6):
+            roundpart(x - 6 + dx, y - 34, z, 0.65, 0.56, 15.5, "Ashlar", 12)
         for dx in [-17, 17]:
             u, v = x - 6 + dx, y - 28 - 0.15 * dx
-            block(u, v, 8, 8, z + h, z + 32, "Ashlar", -0.14)
-            block(u, v, 9, 9, z + 32, z + 33, "Flashing", -0.14)
-            roundpart(u, v, z + 33, 5.3, 0.48, 11, "Patina", 4)
-            roundpart(u, v, z + 44, 0.45, 0.24, 2, "Gold", 6)
-    if title == "Brotherton Library":
-        roundpart(-125, 489 + north_shift, z + h, 13, 11, 2, "Patina", 40)
-        roundpart(-125, 489 + north_shift, z + h + 2, 11, 8, 1.4, "Sky", 40)
-    if title == "Edward Boyle Library":
+            block(u, v, 8.2, 8.2, z + h, z + 32.5, "Ashlar", -0.14)
+            block(u, v, 9.4, 9.4, z + 32.5, z + 33.8, "Flashing", -0.14)
+            # Belfry drum
+            roundpart(u, v, z + 33.8, 3.8, 3.5, 4.2, "Ashlar", 16)
+            roundpart(u, v, z + 38.0, 4.2, 0.45, 11.5, "Patina", 8)
+            roundpart(u, v, z + 49.5, 0.48, 0.20, 2.4, "Gold", 10)
+
+    elif title == "Brotherton Library":
+        roundpart(-125, 489 + north_shift, z + h, 14.2, 12.8, 2.4, "Ashlar", 40)
+        roundpart(-125, 489 + north_shift, z + h + 2.4, 12.8, 9.5, 3.2, "Patina", 40)
+        roundpart(-125, 489 + north_shift, z + h + 5.6, 9.5, 4.2, 2.2, "Patina", 40)
+        roundpart(-125, 489 + north_shift, z + h + 7.8, 4.2, 3.6, 1.8, "Sky", 32)
+        roundpart(-125, 489 + north_shift, z + h + 9.6, 3.8, 0.4, 1.1, "Patina", 32)
+
+    elif title == "Edward Boyle Library":
         for level in np.arange(3, h, 3.5):
             block(x + 19.3, y, 1.55, 62, z + level, z + level + 0.74, "Flashing")
             block(x - 19.3, y, 1.55, 62, z + level, z + level + 0.74, "Flashing")
+
+    elif title == "Corn Exchange" and g is not None:
+        # Iconic Grade I Victorian oval domed roof
+        ang = oriented(g)
+        minr = g.minimum_rotated_rectangle
+        mc = np.array(minr.exterior.coords)
+        l0 = float(np.linalg.norm(mc[1] - mc[0]))
+        l1 = float(np.linalg.norm(mc[2] - mc[1]))
+        rx, ry = max(l0, l1) * 0.47, min(l0, l1) * 0.47
+        oval_dome(x, y, z + max(13.5, h - 8.5), rx, ry, 9.5, ang, "Patina", "Metal", segs=36, rings=10)
+
+    elif title == "Trinity Leeds" and g is not None and g.area > 1800:
+        # Sweeping glazed gridshell dome over Trinity Leeds
+        ang = oriented(g)
+        oval_dome(x, y, z + h, 22.0, 15.0, 7.5, ang, "Sky", "Metal", segs=28, rings=8)
+
+    elif title in ("Bridgewater Place", "Altus House", "Sky Plaza"):
+        # Crisp rooftop parapet crown & architectural spire/beacon
+        block(x, y, 14.0, 14.0, z + h, z + h + 2.4, "Metal")
+        block(x, y, 8.0, 8.0, z + h + 2.4, z + h + 4.2, "Charcoal")
 
 
 def select(t, h, x, y, size):
     b = t["building"]
     title = t.get("name", "")
-    if title in ["Parkinson Building", "Leeds Civic Hall", "Brotherton Library"]:
+    if title in [
+        "Parkinson Building",
+        "Leeds Civic Hall",
+        "Brotherton Library",
+        "The Queens Hotel",
+    ]:
         return "Portland"
-    if title == "Leeds Town Hall":
+    if title in ["Leeds Town Hall", "Corn Exchange", "Leeds Cathedral", "Holy Trinity Church"]:
         return "Limestone"
+    if title == "Broadcasting Tower":
+        return "Corten"
+    if title == "First Direct Bank Arena":
+        return "Arena"
+    if title in ("Bridgewater Place", "Altus House", "Sky Plaza", "1 City Square", "City Square House"):
+        return "Curtain"
+    if title == "Candle House":
+        return "Mill"
     if title == "Edward Boyle Library":
         return "Campus"
     if t.get("building:material") == "glass" or h >= 37:
         return rand.choice(["Curtain", "Steel", "Curtain"])
     if (
         b in ["house", "terrace", "detached", "semidetached_house"]
-        or b == "residential"
-        and size < 230
+        or (b == "residential" and size < 230)
     ):
         return rand.choice(["Terrace", "Row"])
     if b in ("university", "school", "hospital", "dormitory") or (
@@ -1199,7 +1239,7 @@ def select(t, h, x, y, size):
         return rand.choice(["Mill", "Campus", "Campus", "Portland", "Limestone"])
     if b in ("commercial", "office", "retail", "hotel") and size > 600:
         return rand.choice(["Curtain", "Steel", "Victorian", "Limestone", "Campus"])
-    if b in ("church", "civic", "public"):
+    if b in ("church", "civic", "public", "cathedral"):
         return "Limestone"
     return rand.choice(
         ["Mill", "Mill", "Victorian", "Limestone", "Campus", "Victorian", "Portland"]
@@ -1209,32 +1249,35 @@ def select(t, h, x, y, size):
 catalog = []
 counts = Counter()
 labels = {}
-# Railway geometry follows OSM centre lines and the station canopy footprint.
-palette.update(
-    Track="4e4948", TrackSteel="b2aead", Platform="b5aea1", CanopyEdge="9fadb1"
-)
+
+# Railway geometry & vaulted Leeds Railway Station train shed
 station_level = float(ground(220, -732)) + 5.1
-# Texture the narrow strips with cross ties and continuous steel rails, also on mobile.
-ballast = Image.new("RGB", (256, 256), (83, 76, 71))
+ballast = Image.new("RGB", (512, 512), (76, 70, 65))
 brush = ImageDraw.Draw(ballast)
-for tick in range(0, 256, 32):
-    brush.rectangle((19, tick, 236, tick + 10), fill=(46, 42, 40))
-for rail in (64, 192):
-    brush.rectangle((rail - 4, 0, rail + 4, 255), fill=(184, 183, 175))
-maps["Track"] = materials.grain(ballast, 11)
+for tick in range(0, 512, 32):
+    brush.rectangle((36, tick, 476, tick + 12), fill=(44, 40, 38))
+for rail in (128, 384):
+    brush.rectangle((rail - 6, 0, rail + 6, 511), fill=(192, 192, 186))
+maps["Track"] = materials.grain(ballast, 10)
 maps["Track"].save("textures/Track.png")
-palette.pop("Track")
+tr_hf = np.asarray(maps["Track"].convert("L"), dtype="float32") / 255.0
+normals["Track"] = materials.height_to_normal(tr_hf, 2.8)
+orms["Track"] = materials.pack_orm(
+    np.full((512, 512), 0.85, dtype="float32"),
+    np.full((512, 512), 0.78, dtype="float32"),
+    np.full((512, 512), 0.12, dtype="float32"),
+)
 
 
 def tracks_z(q):
     x, y = q.T
     t = np.clip((740 - np.hypot(x - 215, y + 726)) / 440, 0, 1)
-    return (1 - t) * (ground(x, y) + 0.4) + t * station_level
+    return (1 - t) * (ground(x, y) + 0.42) + t * station_level
 
 
 for g in railways:
     for line in lines(g):
-        a = np.array(s.segmentize(line.simplify(0.29), 18).coords)
+        a = np.array(s.segmentize(line.simplify(0.29), 16).coords)
         if len(a) < 2:
             continue
         v = np.gradient(a, axis=0)
@@ -1264,6 +1307,7 @@ for g in railways:
                     np.c_[dist[:-1], dist[1:], dist[1:], dist[:-1]].ravel(),
                 ]
             quads(key, np.c_[xy, tracks_z(xy) + dz], uv)
+
 for k, t, oid, g in features:
     if k != "platform":
         continue
@@ -1277,34 +1321,56 @@ for k, t, oid, g in features:
             quads(
                 "Cooling", np.stack((a - [0, 0, 1.24], b - [0, 0, 1.24], b, a), axis=1)
             )
-im = Image.new("RGB", (256, 256), (166, 177, 180))
+
+# Crisp 512x512 vaulted station glass/steel canopy texture + Normal/ORM
+im = Image.new("RGB", (512, 512), (170, 182, 188))
 d = ImageDraw.Draw(im)
-for j in range(0, 256, 64):
-    d.rectangle((0, j + 8, 255, j + 34), fill=(82, 112, 131))
-    for v in range(0, 256, 16):
-        d.line((v, j + 8, v, j + 34), fill=(186, 201, 203), width=2)
-    d.line((0, j, 255, j), fill=(63, 71, 73), width=3)
-    d.line((0, j + 38, 255, j + 38), fill=(237, 232, 211), width=3)
+ts_h = Image.new("L", (512, 512), 180)
+hd = ImageDraw.Draw(ts_h)
+for j in range(0, 512, 64):
+    d.rectangle((0, j + 8, 511, j + 44), fill=(72, 108, 134))
+    hd.rectangle((0, j + 8, 511, j + 44), fill=110)
+    for v_pos in range(0, 512, 16):
+        d.line((v_pos, j + 8, v_pos, j + 44), fill=(194, 208, 214), width=2)
+        hd.line((v_pos, j + 8, v_pos, j + 44), fill=215, width=2)
+    d.line((0, j, 511, j), fill=(52, 60, 64), width=4)
+    hd.line((0, j, 511, j), fill=250, width=4)
+    d.line((0, j + 48, 511, j + 48), fill=(232, 228, 214), width=3)
 maps["TrainShed"] = im
 im.save("textures/TrainShed.png")
+ts_hf = np.asarray(ts_h, dtype="float32") / 255.0
+normals["TrainShed"] = materials.height_to_normal(ts_hf, 2.6)
+orms["TrainShed"] = materials.pack_orm(
+    np.full((512, 512), 0.92, dtype="float32"),
+    np.where(ts_hf < 0.5, 0.14, 0.42).astype("float32"),
+    np.where(ts_hf < 0.5, 0.25, 0.65).astype("float32"),
+)
 
 
 def shed(g):
     for p in polygons(g):
-        z = station_level + 10.6
-        xy, f = surface(p)
-        add("TrainShed", np.c_[xy, np.full(len(xy), z)], f, (xy @ axis(0.3).T) / 47)
+        z_base = station_level + 10.6
+        ang = oriented(p)
+        rot = axis(ang)
+        centre = np.array(p.centroid.coords[0])
+        xy, f = surface(s.segmentize(p, 8))
+        # Subtle multi-bay barrel-vault undulation across the real Leeds Station roof!
+        loc = (xy - centre) @ rot.T
+        vault = 1.65 * np.abs(np.sin(loc[:, 1] * math.pi / 22.0))
+        add("TrainShed", np.c_[xy, z_base + vault], f, (xy @ axis(0.3).T) / 42)
         for r in [s.orient_polygons(p).exterior]:
             q = np.array(r.coords)
-            a = np.c_[q[:-1], np.full(len(q) - 1, z)]
-            b = np.c_[q[1:], np.full(len(q) - 1, z)]
+            loc_q = (q - centre) @ rot.T
+            zq = z_base + 1.65 * np.abs(np.sin(loc_q[:, 1] * math.pi / 22.0))
+            a = np.c_[q[:-1], zq[:-1]]
+            b = np.c_[q[1:], zq[1:]]
             quads(
                 "CanopyEdge",
-                np.stack([a - [0, 0, 1.32], b - [0, 0, 1.32], b, a], axis=1),
+                np.stack([a - [0, 0, 1.35], b - [0, 0, 1.35], b, a], axis=1),
             )
             for dist in np.arange(0, r.length, 13):
                 pos = r.interpolate(dist)
-                block(pos.x, pos.y, 0.72, 0.72, station_level - 0.5, z, "Metal")
+                block(pos.x, pos.y, 0.72, 0.72, station_level - 0.5, z_base + 0.4, "Metal")
 
 
 staircases = steps.build(
@@ -1318,50 +1384,105 @@ staircases = steps.build(
     block,
     quads,
     maps,
+    normals,
+    orms,
     palette,
     leafcolors,
 )
+
 part_items = [(a, q, q.centroid) for l, a, i, q in features if l == "part" and not q.is_empty]
 rand.seed(579)
 before_buildings = totals.copy()
+saved_lidar_heights = {}
+
+SCULPTED_ROOF_LANDMARKS = {
+    "Parkinson Building",
+    "Leeds Civic Hall",
+    "Leeds Town Hall",
+    "Brotherton Library",
+    "Corn Exchange",
+    "Leeds Railway Station",
+    "Bridgewater Place",
+    "Altus House",
+    "Sky Plaza",
+    "Candle House",
+    "Broadcasting Tower",
+    "1 City Square",
+    "First Direct Bank Arena",
+}
+
 for k, t, oid, g in features:
     if k != "building" or g.area < 2:
         continue
     x, y = g.centroid.coords[0]
     title = t.get("name", "")
     z = float(ground(x, y))
-    h, src = height(t, g)
+    h, src, st = height(t, g, oid=oid)
+    if st is not None and not mobile:
+        saved_lidar_heights[oid] = {
+            k_s: st[k_s]
+            for k_s in ("eave_h", "peak_h", "roof_rise", "p25", "p50", "p75", "p90", "p95", "samples", "stepped")
+        }
+
     if src == "estimated":
         h = {
             "Parkinson Building": 20,
             "Edward Boyle Library": 24.5,
             "Brotherton Library": 17,
-            "First Direct Bank Arena": 29,
+            "First Direct Bank Arena": 34,
         }.get(title, h)
+    # Parkinson Building main wing sits at ~20m while the sculpted tower rises to 57m
+    if title == "Parkinson Building":
+        h = 20.0
+    elif title == "Leeds Town Hall":
+        h = 19.5
+    elif title == "Leeds Civic Hall":
+        h = 19.0
+    elif title == "Brotherton Library":
+        h = 16.0
+    elif title == "Corn Exchange":
+        h = 15.0
+
     rand.seed(oid)
     mat = select(t, h, x, y, g.area)
     if title == "The Triangle":
-        if src == "estimated":
-            h = 21
         mat = "Mill"
     if title == "Leeds Railway Station":
         mat = "Steel"
         z = station_level + 2.6
-    rshape = t.get("roof:shape", "")  
+        h = min(h, 14.0)
+
+    rshape = t.get("roof:shape", "")
     rmat = t.get("roof:material", "")
     roof_h = number(t.get("roof:height"))
+    if roof_h <= 0 and st is not None and st.get("roof_rise", 0) > 1.35:
+        roof_h = st["roof_rise"]
+
     pitched = (
         mat in ["Terrace", "Row"]
-       or rshape in ("gabled", "hipped", "half-hipped", "pyramidal", "mansard")
-        or (rshape != "flat" and mat in ("Mill", "Victorian") and g.area < 350 and rand.random() < 0.6)
-    ) and h > 5
+        or rshape in ("gabled", "hipped", "half-hipped", "pyramidal", "mansard")
+        or (
+            rshape != "flat"
+            and st is not None
+            and st.get("roof_rise", 0) > 1.6
+            and h < 26
+            and g.area < 550
+        )
+        or (
+            rshape != "flat"
+            and mat in ("Mill", "Victorian")
+            and g.area < 350
+            and rand.random() < 0.55
+        )
+    ) and h > 5 and title not in SCULPTED_ROOF_LANDMARKS
+
     if rmat in ("slate",):
         roof = "Slate"
-    elif rmat in ("tile", "clay", "roof_tiles"):    
+    elif rmat in ("tile", "clay", "roof_tiles"):
         roof = "Clay"
-    elif rmat in ("metal", "zinc", "copper"):    
+    elif rmat in ("metal", "zinc", "copper"):
         roof = "Zinc"
-    else:    
+    else:
         roof = rand.choice(
             ["Slate", "Slate", "Slate", "Clay"]
             if pitched
@@ -1369,6 +1490,14 @@ for k, t, oid, g in features:
         )
     if title in ("Parkinson Building", "Leeds Civic Hall", "Leeds Town Hall"):
         roof = "Zinc"
+
+    # Use genuine z18 aerial roof orthophoto on buildings <= 30m (minimizes oblique tower parallax!)
+    use_aerial_roof = (
+        hi_res_sat
+        and h <= 30.0
+        and title not in SCULPTED_ROOF_LANDMARKS
+    )
+
     snapshot = totals.copy()
     if title != "Leeds Railway Station":
         bx0, by0, bx1, by1 = g.bounds
@@ -1381,32 +1510,88 @@ for k, t, oid, g in features:
             subparts = []
     else:
         subparts = []
+
     if subparts:
+        # Check whether ground-level subparts actually cover the base building footprint.
+        # E.g. Leeds Town Hall only has OSM building:parts for its upper tower/domes (min_height>=20m),
+        # so we MUST extrude the parent base building first to avoid a floating upper tower!
+        ground_part_area = sum(
+            foot.area
+            for tags, foot in subparts
+            if (number(tags.get("min_height")) or number(tags.get("building:min_level")) * 3.5) < 1.5
+        )
+        if ground_part_area < g.area * 0.65:
+            for poly in polygons(g):
+                if mobile and title not in ("Leeds Town Hall", "Bridgewater Place"):
+                    poly = poly.simplify(0.55)
+                structure(
+                    poly,
+                    mat,
+                    z,
+                    h,
+                    roof,
+                    pitched,
+                    not mobile or title == "Leeds Town Hall",
+                    0.0,
+                    roof_h,
+                    use_aerial_roof=use_aerial_roof,
+                )
         for tags, foot in subparts:
-            ph, psrc = height(tags, foot)
+            ph, psrc, pst = height(tags, foot)
             if psrc == "estimated":
                 ph = h
-            pmin = number(tags.get("min_height")) or number(tags.get("building:min_level")) * 3.5    
+            # Leeds Town Hall's 68.6m Victoria Clock Tower is sculpted in detail by landmark();
+            # skip raw rectangular OSM tower extrusion so it doesn't overlap the clock & dome.
+            if title == "Leeds Town Hall" and ph > 42:
+                continue
+            pmin = number(tags.get("min_height")) or number(tags.get("building:min_level")) * 3.5
             if pmin >= ph - 1.5:
                 pmin = 0.0
-            ptags = {**t, **tags, "building": tags.get("building") or tags.get("building:part") or t.get("building", "yes")}    
-            pmat = "Curtain" if title == "Bridgewater Place" else select(ptags, ph, x, y, foot.area)
+            ptags = {
+                **t,
+                **tags,
+                "building": tags.get("building")
+                or tags.get("building:part")
+                or t.get("building", "yes"),
+            }
+            pmat = (
+                "Curtain"
+                if title == "Bridgewater Place"
+                else select(ptags, ph, x, y, foot.area)
+            )
             prshape = tags.get("roof:shape", "")
-            ppitched = prshape in ("gabled", "hipped", "half-hipped", "pyramidal") and (ph - pmin) > 4
+            ppitched = (
+                prshape in ("gabled", "hipped", "half-hipped", "pyramidal")
+                and (ph - pmin) > 4
+            )
             proof_h = number(tags.get("roof:height"))
-            proof = "Zinc" if title == "Bridgewater Place" else ("Slate" if ppitched else roof)
+            proof = (
+                "Zinc"
+                if title == "Bridgewater Place"
+                else ("Slate" if ppitched else roof)
+            )
+            part_aerial = hi_res_sat and ph <= 30.0 and title not in SCULPTED_ROOF_LANDMARKS
             for poly in polygons(foot):
                 if mobile and title != "Bridgewater Place":
                     poly = poly.simplify(0.45)
                 structure(
-                    poly, pmat, z, ph, proof, ppitched, not mobile, pmin, proof_h
+                    poly,
+                    pmat,
+                    z,
+                    ph,
+                    proof,
+                    ppitched,
+                    not mobile,
+                    pmin,
+                    proof_h,
+                    use_aerial_roof=part_aerial,
                 )
     else:
         if title == "Leeds Railway Station":
             for k2, t2, i2, g2 in features:
                 if k2 == "station_roof":
                     shed(g2)
-        major = title in [
+        major = title in (
             "The Triangle",
             "Parkinson Building",
             "Leeds Town Hall",
@@ -1414,12 +1599,56 @@ for k, t, oid, g in features:
             "Leeds Railway Station",
             "Edward Boyle Library",
             "Trinity Leeds",
-        ]
+            "Corn Exchange",
+            "First Direct Bank Arena",
+            "Broadcasting Tower",
+            "Bridgewater Place",
+            "Altus House",
+            "The Queens Hotel",
+        )
+        # Extract real 1m LiDAR stepped upper tiers/penthouses on large buildings!
+        tiers = []
+        if (
+            has_lidar
+            and not mobile
+            and st is not None
+            and st.get("stepped")
+            and title not in ("Parkinson Building", "Leeds Town Hall", "Leeds Civic Hall", "Corn Exchange", "Brotherton Library", "Leeds Railway Station")
+        ):
+            tiers = ld.upper_tiers(g, st)
+
+        base_body_h = tiers[0][1] if tiers else h
         for poly in polygons(g):
             if mobile and not major:
                 poly = poly.simplify(0.64)
-            structure(poly, mat, z, h, roof, pitched, not mobile or major, 0.0, roof_h)
-    landmark(title, x, y, z, h)
+            structure(
+                poly,
+                mat,
+                z,
+                base_body_h,
+                roof,
+                pitched and not tiers,
+                not mobile or major,
+                0.0,
+                roof_h,
+                use_aerial_roof=use_aerial_roof,
+            )
+        for tier_poly, t_base, t_top in tiers:
+            for tp in polygons(tier_poly):
+                structure(
+                    tp,
+                    mat,
+                    z,
+                    t_top,
+                    roof,
+                    False,
+                    True,
+                    max(0.0, t_base - 0.6),
+                    0.0,
+                    use_aerial_roof=hi_res_sat and t_top <= 30.0 and title not in SCULPTED_ROOF_LANDMARKS,
+                )
+
+    landmark(title, x, y, z, h, g=g)
     if title:
         labels[title] = [round(x, 2), round(z + h, 2), round(-y, 2)]
     for name in totals:
@@ -1428,11 +1657,17 @@ for k, t, oid, g in features:
                 links[name].append([before_buildings[name], -1])
             links[name].append([totals[name], len(catalog)])
     catalog.append(
-        [oid, title, t["building"], round(x, 2), round(y, 2), h, src, mat, round(z, 2)]
+        [oid, title, t["building"], round(x, 2), round(y, 2), round(h, 1), src, mat, round(z, 2)]
     )
     counts[src] += 1
-print("Buildings", counts, "cars", len(cars), "faces", sum(totals.values()))
 
+if saved_lidar_heights and not mobile:
+    lidar_height_cache_path.write_text(
+        json.dumps(saved_lidar_heights, separators=(",", ":")), encoding="utf8"
+    )
+print("Buildings", counts, "faces", sum(totals.values()))
+
+# Assemble glTF 2.0 Scene with full PBR (Albedo + Normal + MetallicRoughness/ORM)
 scene = tm.Scene()
 for name, items in batches.items():
     off = 0
@@ -1447,19 +1682,40 @@ for name, items in batches.items():
             uvs.append(uv)
     vertices = np.vstack(vs)[:, [0, 2, 1]] * [1, 1, -1]
     mesh = tm.Trimesh(vertices.astype("float32"), np.vstack(fs), process=False)
+
     albedo_map = maps.get(name)
-    if mobile and albedo_map and name != "Earth":
-        albedo_map = albedo_map.resize((256, 256), 3)
+    normal_map = None if mobile else normals.get(name)
+    orm_map = None if mobile else orms.get(name)
+
+    if mobile and albedo_map and name not in ("Earth", "AerialRoof"):
+        albedo_map = albedo_map.resize((256, 256), Image.Resampling.LANCZOS)
         albedo_map.format = "JPEG"
+    elif not mobile and albedo_map and name not in ("Earth", "AerialRoof"):
+        albedo_map = albedo_map.copy()
+        albedo_map.format = "JPEG"
+    if normal_map is not None:
+        normal_map = normal_map.resize((512, 512), Image.Resampling.LANCZOS)
+        normal_map.format = "PNG"
+    if orm_map is not None:
+        orm_map = orm_map.resize((512, 512), Image.Resampling.LANCZOS)
+        orm_map.format = "JPEG"
+
     base = list(bytes.fromhex(palette.get(name, "ffffff")))
-    shiny = name in ("Curtain", "Steel", "Sky", "Canal", "Metal", "Patina")
-    pbr = tm.visual.material.PBRMaterial(
+    shiny = name in ("Curtain", "Steel", "Sky", "Canal", "Metal", "Patina", "Arena", "TrainShed")
+    pbr_kwargs = dict(
         name=name,
         baseColorTexture=albedo_map,
         baseColorFactor=[round(255 * (v / 255) ** 2.2) for v in base] + [255],
-        roughnessFactor=0.29 if shiny else 0.84,
-        metallicFactor=0.22 if shiny else 0.015,
+        roughnessFactor=1.0 if orm_map is not None else (0.18 if name == "Canal" else (0.28 if shiny else 0.84)),
+        metallicFactor=1.0 if orm_map is not None else (0.05 if name == "Canal" else (0.32 if shiny else 0.02)),
     )
+    if normal_map is not None and uvs:
+        pbr_kwargs["normalTexture"] = normal_map
+    if orm_map is not None and uvs:
+        pbr_kwargs["metallicRoughnessTexture"] = orm_map
+        pbr_kwargs["occlusionTexture"] = orm_map
+
+    pbr = tm.visual.material.PBRMaterial(**pbr_kwargs)
     mesh.visual = tm.visual.TextureVisuals(
         material=pbr, uv=np.vstack(uvs) if uvs else None
     )
@@ -1468,7 +1724,7 @@ for name, items in batches.items():
         mesh.visual.vertex_attributes["color"] = np.c_[
             rgb, np.full(len(rgb), 255, dtype="uint8")
         ]
-    if name in ("Foliage", "Earth"):
+    if name in ("Foliage", "Earth", "Patina", "Sky", "TrainShed", "AerialRoof"):
         _ = mesh.vertex_normals
     assert (albedo_map is None) == (not uvs), name
     if uvs:
@@ -1480,6 +1736,7 @@ for name, items in batches.items():
             row[0] = int(keep[: row[0]].sum())
         mesh.update_faces(keep)
     scene.add_geometry(mesh, geom_name=name, node_name=name)
+
 source = credit
 if credit.startswith("EOx"):
     source = (
@@ -1490,8 +1747,8 @@ if credit.startswith("EOx"):
 scene.metadata.update(
     credit=source,
     osm="© OpenStreetMap contributors, ODbL 1.0 https://www.openstreetmap.org/copyright",
-    elevation="Mapzen Terrain Tiles / AWS",
-    canopy="Meta and World Resources Institute (WRI) 2024 CHM, CC BY 4.0. Source imagery for CHM © 2016 Maxar.",
+    elevation="UK Environment Agency 1m LiDAR DTM/DSM (OGL v3.0)" if has_lidar else "Mapzen Terrain Tiles / AWS",
+    canopy="UK EA 1m LiDAR nDSM & Meta/WRI CHM",
     origin_lon_lat=[-1.5515, 53.8010],
     timestamp=data["osm3s"]["timestamp_osm_base"],
 )
@@ -1504,12 +1761,8 @@ def gltf_attributes(doc):
     for m in doc["meshes"]:
         for part in m["primitives"]:
             for acc in part["attributes"].values():
-                doc["bufferViews"][doc["accessors"][acc]["bufferView"]]["target"] = (
-                    34962
-                )
-            doc["bufferViews"][doc["accessors"][part["indices"]]["bufferView"]][
-                "target"
-            ] = 34963
+                doc["bufferViews"][doc["accessors"][acc]["bufferView"]]["target"] = 34962
+            doc["bufferViews"][doc["accessors"][part["indices"]]["bufferView"]]["target"] = 34963
 
 
 out = Path("leeds_mobile.glb" if mobile else "leeds_realistic_3d.glb")
@@ -1523,6 +1776,7 @@ for name, obj in loaded.geometry.items():
             and np.isfinite(obj.visual.uv).all()
         ), name
 print("GLB", out.stat().st_size, loaded.bounds, len(loaded.geometry), len(maps))
+
 with open(
     "cache/mobile.csv" if mobile else "buildings.csv",
     "w",
@@ -1544,21 +1798,27 @@ with open(
         ]
     )
     writer.writerows(catalog)
+
 pins = [
     "Leeds Railway Station",
     "The Triangle",
     "Bridgewater Place",
+    "Altus House",
+    "Broadcasting Tower",
     "Parkinson Building",
     "Edward Boyle Library",
     "Leeds Civic Hall",
     "Leeds Town Hall",
     "Leeds University Union",
     "Trinity Leeds",
+    "Corn Exchange",
     "First Direct Bank Arena",
     "1 City Square",
     "Brotherton Library",
     "Leeds General Infirmary",
 ]
+
+
 def _export_routes():
     inner = frame.buffer(-14)
     speed_map = {
@@ -1590,10 +1850,10 @@ def _export_routes():
             if seg.length < 48:
                 continue
             simp = seg.simplify(1.8)
-            coords = list(simp.coords)
-            if len(coords) < 2:
+            coords_l = list(simp.coords)
+            if len(coords_l) < 2:
                 continue
-            flat = [round(v, 1) for x, y in coords for v in (x, -y)]
+            flat = [round(v, 1) for x, y in coords_l for v in (x, -y)]
             oneway = 1 if t.get("oneway") == "yes" else 0
             lane = 0.0 if oneway else round(min(2.2, max(1.15, w * 0.24)), 2)
             car_cand.append(
@@ -1612,10 +1872,10 @@ def _export_routes():
             if seg.length < 24:
                 continue
             simp = seg.simplify(1.5)
-            coords = list(simp.coords)
-            if len(coords) < 2:
+            coords_l = list(simp.coords)
+            if len(coords_l) < 2:
                 continue
-            flat = [round(v, 1) for x, y in coords for v in (x, -y)]
+            flat = [round(v, 1) for x, y in coords_l for v in (x, -y)]
             bonus = 220 if h in ("pedestrian", "footway") else 0
             ped_cand.append((bonus + seg.length, flat))
     ped_cand.sort(key=lambda item: item[0], reverse=True)
@@ -1634,7 +1894,7 @@ meta = dict(
     credit=source,
     trees=len(trees),
     source=credit,
-    dem=np.round(elevation[::8, ::10], 2).tolist(),
+    dem=np.round(elevation[::8, ::8], 2).tolist(),
     size=[X, Y],
     traffic=traffic_routes,
     walkways=walkway_routes,
